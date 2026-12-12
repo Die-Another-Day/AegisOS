@@ -42,10 +42,12 @@ fi
 # the guided installer, so the bootstrap delivers it too.
 # aegis-update hash recomputed 2026-12-12: in-place updates (apt +
 # signed patch bundles with rollback; full image stays as fallback).
+# aegis-install hash recomputed 2026-12-12: dual-boot alongside
+# Windows mode (NTFS shrink, ESP reuse, GRUB Windows entry).
 FILES="aegis-v6/src/bin/aegis-gui|/usr/local/bin/aegis-gui|943532f09479b61dbeed0b4272beecf6312d0757cb421141c795b16496f247a6
 aegis-v6/bin/aegis-tools|/usr/local/bin/aegis-tools|7c3930e8fcfd8bac9cbdf3e5c64ebccbc1b21f6fd79eb182ce16df3d6470a22c
 aegis-v6/src/bin/aegis-update|/usr/local/bin/aegis-update|3c7e11f51506aeb56cbb572f2196b5c3771b69ebc62c1e4900dbe1c74ad1cc27
-aegis-v6/src/bin/aegis-install|/usr/local/bin/aegis-install|a72cfa978dae2af32f6129b69fd4d6ed14d66b763c7ff21ae4d8825478b34a61"
+aegis-v6/src/bin/aegis-install|/usr/local/bin/aegis-install|e0142bbe590e629b89fc81c95fd613f04d270562fc1630268bf0f8c82da0b98e"
 
 echo "bootstrap-update: downloading 4 files from $BASE ..."
 while IFS='|' read -r src dest hash; do

@@ -44,12 +44,13 @@ HOST_URL = f"http://10.0.2.2:{PORT}"
 
 # Recomputed 2026-11-24 after the streaming rewrite (aegis-update);
 # aegis-install added 2026-12-12; aegis-update recomputed 2026-12-12
-# for in-place updates. Keep in sync with bootstrap-update.sh.
+# for in-place updates; aegis-install recomputed 2026-12-12 for
+# dual-boot alongside mode. Keep in sync with bootstrap-update.sh.
 EXPECTED = {
     "aegis-v6/src/bin/aegis-gui": "943532f09479b61dbeed0b4272beecf6312d0757cb421141c795b16496f247a6",
     "aegis-v6/bin/aegis-tools": "7c3930e8fcfd8bac9cbdf3e5c64ebccbc1b21f6fd79eb182ce16df3d6470a22c",
     "aegis-v6/src/bin/aegis-update": "3c7e11f51506aeb56cbb572f2196b5c3771b69ebc62c1e4900dbe1c74ad1cc27",
-    "aegis-v6/src/bin/aegis-install": "a72cfa978dae2af32f6129b69fd4d6ed14d66b763c7ff21ae4d8825478b34a61",
+    "aegis-v6/src/bin/aegis-install": "e0142bbe590e629b89fc81c95fd613f04d270562fc1630268bf0f8c82da0b98e",
 }
 
 # The v6.0.0 image ships the OLD updater (222cf879...); only the

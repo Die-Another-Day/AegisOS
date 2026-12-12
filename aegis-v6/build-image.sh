@@ -180,6 +180,7 @@ apt-get install -y --no-install-recommends \
   pciutils usbutils lshw firmware-linux upower acpi htop auditd nftables \
   fdisk dosfstools rsync zstd grub-common grub2-common grub-pc-bin \
   grub-efi-amd64-bin efibootmgr cryptsetup cryptsetup-initramfs \
+  gdisk ntfs-3g os-prober \
   plymouth plymouth-themes qml6-module-qtmultimedia \
   qml6-module-qtquick qml6-module-qtquick-layouts qml6-module-qtquick-controls qml6-module-qtquick-templates \
   thunar
@@ -287,6 +288,9 @@ done
 [ -x "$ROOTFS/usr/sbin/cryptsetup" ] || [ -x "$ROOTFS/sbin/cryptsetup" ] || die "cryptsetup missing from rootfs (aegis-install LUKS path)"
 [ -d "$ROOTFS/usr/lib/grub/i386-pc" ] || die "grub i386-pc modules missing from rootfs (aegis-install BIOS path)"
 [ -d "$ROOTFS/usr/lib/grub/x86_64-efi" ] || die "grub x86_64-efi modules missing from rootfs (aegis-install UEFI path)"
+[ -x "$ROOTFS/usr/sbin/sgdisk" ] || die "sgdisk missing from rootfs (aegis-install alongside path)"
+[ -x "$ROOTFS/usr/sbin/ntfsresize" ] || die "ntfsresize missing from rootfs (aegis-install alongside path)"
+[ -x "$ROOTFS/usr/bin/os-prober" ] || die "os-prober missing from rootfs (aegis-install dual-boot menu)"
 log "aegis-install + installer tools verified in rootfs"
 # --- v6 lab files (always, so they are never stale) -----------------------
 sudo mkdir -p "$ROOTFS/srv/labapp/plugins" "$ROOTFS/srv/labapp/public" "$ROOTFS/srv/labapp/flags" "$ROOTFS/var/log/aegis-lab" "$ROOTFS/var/lib/aegis-lab" "$ROOTFS/etc/aegis-lab"

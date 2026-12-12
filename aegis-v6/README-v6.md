@@ -110,10 +110,56 @@ VirtualBox/QEMU, or a real disk you are willing to erase) and run:
 The guided terminal installer asks for the target disk, username,
 password, hostname, timezone, and whether to LUKS2-encrypt the root
 filesystem, then requires typing `ERASE /dev/<disk>` before anything
-is wiped. It is whole-disk only — no dual-boot, no partition
-resizing — and it refuses the disk the running system booted from,
-any disk with mounted partitions or active swap, and disks too
-small for the rootfs.
+is wiped. It refuses the disk the running system booted from, any
+disk with mounted partitions or active swap, and disks too small
+for the rootfs.
+
+### Dual-boot: install alongside Windows
+
+If the chosen target disk already contains Windows (UEFI/GPT disk
+with Microsoft boot files on the EFI System Partition), the
+installer offers **Install alongside Windows**, Ubuntu-style: you
+choose how much space to give AegisOS, the Windows NTFS partition
+is shrunk with `ntfsresize` (test run first), AegisOS installs
+into the freed space, the existing ESP is reused — never formatted,
+Microsoft files untouched — and the GRUB menu gets both AegisOS
+and Windows Boot Manager entries. If enough unallocated space
+already exists, it installs there without shrinking. Recovery,
+MSR, and other Windows partitions are not touched. Confirmation
+requires typing `SHRINK /dev/<disk>` (or
+`INSTALL ALONGSIDE /dev/<disk>` when no shrink is needed).
+
+Before you start — all of these are hard requirements, checked
+before anything is modified:
+
+- **Back up your Windows files first.** Shrinking a partition is
+  normally safe, but a power cut mid-shrink can destroy data. The
+  installer shows this warning in its summary too.
+- **Disable Fast Startup in Windows** (Control Panel > Power
+  Options > Choose what the power buttons do > uncheck "Turn on
+  fast startup"), then shut down fully. A hibernated or dirty NTFS
+  volume is refused, with these instructions, and nothing is
+  modified.
+- **BitLocker must be off** (decrypted). A BitLocker-encrypted
+  Windows partition is refused; decrypt it in Windows first.
+- **Secure Boot must be off** in firmware (signed shim is not
+  supported yet).
+- Boot the AegisOS installer session itself via **UEFI** so the
+  AegisOS NVRAM boot entry can be created. MBR/BIOS-only Windows
+  disks are not supported for alongside mode (whole-disk install
+  still works there).
+- On first Windows boot after a shrink, Windows may run a disk
+  check (chkdsk) and reboot once — that is expected; let it
+  finish.
+
+Non-interactive alongside form: `aegis-install --disk /dev/sdb
+--alongside --aegis-size-gb 30 --user <name> --hostname <host>
+--timezone Asia/Kolkata --no-encrypt --yes` with
+`AEGIS_INSTALL_PASSWORD` set. The requested size must cover the
+rootfs (plus 1 GiB `/boot` when `--encrypt` is used), and the
+Windows partition must keep at least its `ntfsresize` minimum
+plus a 2 GiB safety margin; requests outside that are refused
+before modification.
 
 Layout: GPT with a 1 MiB BIOS boot partition, a 512 MiB EFI System
 Partition, a 1 GiB unencrypted `/boot` when encryption is on, and
@@ -184,3 +230,9 @@ agree): `SECUREOS_BIND_IP` and `SECUREOS_ALLOW_PUBLIC`. The build fails
   if the VM path cannot show it.
 - VirtualBox cursor + lock-screen unlock are re-verified on the user's
   machine; QEMU is the proof available from the build machine.
+- Dual-boot alongside mode is proven in QEMU against a fake-Windows
+  fixture disk (NTFS shrink, files intact, both GRUB entries, UEFI
+  boot). That is not proof against a real Windows installation:
+  real Windows boot after shrink, real BitLocker/Fast Startup
+  states, real hardware, and Secure Boot remain unproven. Back up
+  before shrinking a real Windows partition.

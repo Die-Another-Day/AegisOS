@@ -25,6 +25,7 @@ apt-get install -y --no-install-recommends auditd nftables \
   adwaita-icon-theme libxkbregistry0/trixie-backports \
   fdisk dosfstools rsync zstd grub-common grub2-common grub-pc-bin \
   grub-efi-amd64-bin efibootmgr cryptsetup cryptsetup-initramfs \
+  gdisk ntfs-3g os-prober \
   || echo "APT_INSTALL_PARTIAL (desktop/lab packages may be missing; see log)"
 # NOTE: libxkbregistry0 must come from backports — the image ships
 # backports libxkbcommon0 1.13.1, and the trixie libxkbregistry0 demands

@@ -1,45 +1,61 @@
 #!/usr/bin/env python3
-"""aegis-install — guided whole-disk installer for AegisOS.
+"""aegis-install — guided installer for AegisOS.
 
 Run as root from a booted AegisOS session. It installs the running
 system onto a SEPARATE target disk:
 
   sudo aegis-install
 
-The guided prompts ask for the target disk, username, password,
-hostname, timezone, and whether the root filesystem should be
-LUKS2-encrypted. Before anything is erased the installer prints a
-summary and requires the exact confirmation `ERASE /dev/<disk>`.
+Two modes:
+  * Whole disk — erase the target and create a fresh GPT layout
+    (BIOS boot + ESP + optional LUKS /boot + root), confirmed by
+    typing `ERASE /dev/<disk>`.
+  * Install alongside Windows — Ubuntu-style dual-boot on a GPT/UEFI
+    Windows disk. The user chooses how much space AegisOS gets; the
+    Windows NTFS partition is shrunk with ntfsresize (or existing
+    unallocated space is used without shrinking), AegisOS partitions
+    are created in the freed space, the existing ESP is reused
+    without formatting it or deleting Microsoft files, and the GRUB
+    menu gets both AegisOS and Windows Boot Manager entries.
+    Confirmed by typing `SHRINK /dev/<disk>` (or
+    `INSTALL ALONGSIDE /dev/<disk>` when no shrink is needed).
 
-Layout (GPT, whole disk only — no dual-boot, no resizing):
-  1 MiB BIOS boot partition (GRUB i386-pc core image on GPT)
-  512 MiB EFI System Partition (FAT32)
-  [1 GiB ext4 /boot, only when encryption is on]
-  rest: ext4 root, optionally inside LUKS2
+The guided prompts ask for the target disk, mode/size when Windows
+is detected, username, password, hostname, timezone, and whether
+the root filesystem should be LUKS2-encrypted.
 
 The installed system gets the user's own account (sudo), the chosen
-hostname/timezone, fresh machine-id and SSH host keys, GRUB for both
-UEFI (removable fallback + NVRAM entry when possible) and BIOS, and
-the Red vs Blue lab still OFF by default. The default `analyst`
-account is removed, so analyst/secure does not work after install;
-root stays locked (sudo model).
+hostname/timezone, fresh machine-id and SSH host keys, and the Red
+vs Blue lab still OFF by default. The default `analyst` account is
+removed, so analyst/secure does not work after install; root stays
+locked (sudo model). Whole-disk installs get GRUB for UEFI + BIOS;
+alongside installs are UEFI-only (existing ESP + NVRAM entry when
+the installer session itself booted via UEFI).
 
 Safety gates (hard refusals, nothing touched): non-root, the disk
 the running system booted from, any disk with mounted partitions or
-active swap, a disk too small for the rootfs, a partition instead of
-a whole disk, and a missing/wrong erase confirmation.
+active swap, a partition instead of a whole disk, too-small
+disk/allocation, missing/wrong confirmation — and for alongside:
+MBR/non-Windows disks, BitLocker, hibernated/dirty NTFS (Fast
+Startup), and shrinks below the ntfsresize minimum plus margin.
+BACK UP WINDOWS FIRST: partition shrinking is well-tested but never
+risk-free, and Secure Boot must be off (signed shim unsupported).
 
 Non-interactive use (testing/automation):
   aegis-install --disk /dev/sdb --user eeshan --hostname aegis \
       --timezone Asia/Kolkata --no-encrypt --yes
+  aegis-install --disk /dev/sda --alongside --aegis-size-gb 64 \
+      --user eeshan --hostname aegis --timezone Asia/Kolkata \
+      --no-encrypt --yes
 Passwords are never taken from argv (world-readable in ps): use
 AEGIS_INSTALL_PASSWORD / AEGIS_INSTALL_LUKS_PASSPHRASE or
 --password-file / --luks-passphrase-file.
 
-If installer tools (rsync, GRUB, cryptsetup, ...) are missing — true
-for the shipped v6.0.0 image — the installer tries to apt-install
-them first and aborts BEFORE wiping anything if that fails (e.g. no
-network). Future image builds bake the packages in.
+If installer tools (rsync, GRUB, cryptsetup, ntfs-3g, ...) are
+missing — true for the shipped v6.0.0 image — the installer tries
+to apt-install them first and aborts BEFORE modifying the target
+disk if that fails (e.g. no network). Future image builds bake the
+packages in.
 """
 import argparse
 import getpass
@@ -47,16 +63,27 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import uuid as uuid_mod
 
 TARGET = "/mnt/aegis-install"
+ESP_CHECK = "/mnt/aegis-install-esp-check"
 LUKS_NAME = "aegis-root"
 ESP_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 BIOSBOOT_GUID = "21686148-6449-6E6F-744E-656564454649"
 LINUXFS_GUID = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 LUKS_GUID = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
+MS_BASIC_GUID = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+MS_RESERVED_GUID = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
+WIN_RECOVERY_GUID = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+# Windows must keep at least this much headroom above the ntfsresize
+# theoretical minimum after a shrink (Windows Update, hiberfil, etc.).
+NTFS_MARGIN = 2 * GIB
 RESERVED_USERS = {"root", "analyst", "labuser", "labweb", "nobody",
                   "daemon", "bin", "sys", "sync", "sshd"}
 
@@ -163,21 +190,30 @@ def dir_size(path):
     return total
 
 
-def required_bytes(encrypt):
+def root_required_bytes():
     used = shutil.disk_usage("/").used
     # Staged update images are not copied; don't demand room for them.
     upd = "/var/lib/aegis/update"
     if os.path.isdir(upd):
         used = max(0, used - dir_size(upd))
-    root_need = int(used * 1.15) + 1024 ** 3          # growth margin
-    overhead = 512 * 1024 ** 2 + 2 * 1024 ** 2          # ESP + biosboot
+    return int(used * 1.15) + GIB                        # growth margin
+
+
+def allocation_required_bytes(encrypt):
+    """Space AegisOS itself needs (root + LUKS /boot), no ESP."""
+    need = root_required_bytes()
     if encrypt:
-        overhead += 1024 ** 3                            # /boot
-    return root_need + overhead
+        need += GIB                                      # /boot
+    return need
 
 
-def validate_disk(disk, encrypt):
-    """All hard safety gates. Returns (node, size). Raises InstallError."""
+def required_bytes(encrypt):
+    overhead = 512 * MIB + 2 * MIB                       # ESP + biosboot
+    return allocation_required_bytes(encrypt) + overhead
+
+
+def validate_disk_basic(disk):
+    """Mode-independent hard safety gates. Returns (node, size)."""
     disk = os.path.realpath(disk)
     if not os.path.exists(disk):
         raise InstallError(f"target disk {disk} does not exist")
@@ -213,17 +249,22 @@ def validate_disk(disk, encrypt):
         if sdisk and sdisk["path"] == disk:
             raise InstallError(
                 f"refusing {disk}: swap is active on {sw} — swapoff first")
-    size = int(node.get("size") or 0)
+    return node, int(node.get("size") or 0)
+
+
+def validate_disk(disk, encrypt):
+    """Whole-disk gates: basic safety + disk large enough to erase."""
+    node, size = validate_disk_basic(disk)
     need = required_bytes(encrypt)
     if size < need:
         raise InstallError(
-            f"target disk {disk} is too small: {size / 1024**3:.1f} GiB "
-            f"available, about {need / 1024**3:.1f} GiB needed for the "
+            f"target disk {disk} is too small: {size / GIB:.1f} GiB "
+            f"available, about {need / GIB:.1f} GiB needed for the "
             "rootfs plus ESP/boot partitions and margin")
     return node, size
 
 
-def list_candidate_disks(encrypt):
+def list_candidate_disks(encrypt=None):
     devices = flatten(lsblk_tree())
     boot = root_disk_path(devices)
     out = []
@@ -239,6 +280,319 @@ def list_candidate_disks(encrypt):
         out.append(f"  {node['path']}  {int(node['size']) / 1024**3:.1f} GiB"
                    f"  {model}{note}")
     return out
+
+
+# --- GPT / Windows detection (alongside mode) --------------------------------
+
+def _guid_str(raw):
+    return str(uuid_mod.UUID(bytes_le=raw)).upper()
+
+
+def read_gpt(disk):
+    """Parse the GPT ourselves (no tools needed). Returns dict or None
+    when the disk has no GPT (MBR / blank / unreadable)."""
+    try:
+        with open(disk, "rb") as f:
+            head = f.read(4096 * 2)
+    except OSError:
+        return None
+    for sector in (512, 4096):
+        if len(head) < sector + 92 or head[sector:sector + 8] != b"EFI PART":
+            continue
+        hdr = head[sector:sector + 92]
+        (_sig, _rev, _hsize, _crc, _res, _cur, _bak, first_usable,
+         last_usable, _disk_guid, entries_lba, num_entries,
+         entry_size, _entries_crc) = struct.unpack(
+            "<8sIIIIQQQQ16sQIII", hdr[:92])
+        if entry_size < 128 or num_entries == 0 or num_entries > 1024:
+            continue
+        parts = []
+        try:
+            with open(disk, "rb") as f:
+                f.seek(entries_lba * sector)
+                blob = f.read(num_entries * entry_size)
+        except OSError:
+            return None
+        for i in range(num_entries):
+            e = blob[i * entry_size:(i + 1) * entry_size]
+            if len(e) < 128:
+                break
+            type_guid = _guid_str(e[0:16])
+            if type_guid == "00000000-0000-0000-0000-000000000000":
+                continue
+            uniq = _guid_str(e[16:32])
+            first, last, attrs = struct.unpack("<QQQ", e[32:56])
+            name = e[56:128].decode("utf-16-le", errors="replace") \
+                .rstrip("\x00")
+            parts.append({
+                "number": i + 1,
+                "path": part_path(disk, i + 1),
+                "type": type_guid,
+                "uuid": uniq,
+                "start": first,
+                "end": last,
+                "size_sectors": last - first + 1,
+                "attrs": attrs,
+                "name": name,
+            })
+        return {"sector": sector, "first_usable": first_usable,
+                "last_usable": last_usable, "partitions": parts}
+    return None
+
+
+def blkid_value(dev, key):
+    rc, out = run(["blkid", "-p", "-s", key, "-o", "value", dev],
+                  check=False)
+    return out.strip() if rc == 0 else ""
+
+
+def _find_child_ci(parent, wanted):
+    try:
+        for name in os.listdir(parent):
+            if name.lower() == wanted.lower():
+                return os.path.join(parent, name)
+    except OSError:
+        pass
+    return None
+
+
+def esp_has_microsoft(esp_dev):
+    """Mount the ESP read-only and look for the Windows boot manager."""
+    if os.path.ismount(ESP_CHECK):
+        raise InstallError(f"{ESP_CHECK} is already mounted; refusing")
+    os.makedirs(ESP_CHECK, exist_ok=True)
+    try:
+        run(["mount", "-o", "ro", esp_dev, ESP_CHECK])
+    except InstallError:
+        return False
+    try:
+        efi = _find_child_ci(ESP_CHECK, "EFI")
+        if not efi:
+            return False
+        ms = _find_child_ci(efi, "Microsoft")
+        boot = _find_child_ci(ms, "Boot") if ms else None
+        if not boot:
+            return False
+        return bool(_find_child_ci(boot, "bootmgfw.efi")
+                    and _find_child_ci(boot, "BCD"))
+    finally:
+        umount(ESP_CHECK)
+
+
+def is_bitlocker(part_dev):
+    if blkid_value(part_dev, "TYPE").lower() == "bitlocker":
+        return True
+    try:
+        with open(part_dev, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return False
+    # BitLocker volumes carry the OEM ID "-FVE-FS-" at offset 3.
+    return head[3:11] == b"-FVE-FS-"
+
+
+def detect_windows(disk):
+    """Return a layout dict when the disk looks like a GPT/UEFI
+    Windows disk (ESP with Microsoft boot files + NTFS system
+    partition), else None. Read-only; mounts the ESP ro briefly."""
+    gpt = read_gpt(disk)
+    if not gpt:
+        return None
+    esp = None
+    ntfs_candidates = []
+    for p in gpt["partitions"]:
+        p["fstype"] = blkid_value(p["path"], "TYPE")
+        if p["type"] == ESP_GUID and esp is None:
+            esp = p
+        if p["type"] == MS_BASIC_GUID and (
+                p["fstype"].lower() in ("ntfs", "bitlocker")
+                or is_bitlocker(p["path"])):
+            ntfs_candidates.append(p)
+    if esp is None or not ntfs_candidates:
+        return None
+    if not esp_has_microsoft(esp["path"]):
+        return None
+    ntfs_candidates.sort(key=lambda p: -p["size_sectors"])
+    return {"gpt": gpt, "esp": esp, "candidates": ntfs_candidates,
+            "windows": ntfs_candidates[0]}
+
+
+def free_extents(gpt):
+    """Unallocated extents (start_sector, end_sector) inside the
+    usable GPT area, 1 MiB-aligned starts."""
+    sector = gpt["sector"]
+    align = max(1, MIB // sector)
+    extents = []
+    cursor = gpt["first_usable"]
+    for p in sorted(gpt["partitions"], key=lambda x: x["start"]):
+        if p["start"] > cursor:
+            extents.append((cursor, p["start"] - 1))
+        cursor = max(cursor, p["end"] + 1)
+    if cursor <= gpt["last_usable"]:
+        extents.append((cursor, gpt["last_usable"]))
+    out = []
+    for start, end in extents:
+        aligned = ((start + align - 1) // align) * align
+        if end >= aligned:
+            out.append((aligned, end))
+    return out
+
+
+def ntfs_has_windows(part_dev):
+    """True when the NTFS volume contains \\Windows\\System32\\winload.*"""
+    if not shutil.which("ntfsls"):
+        return None
+    for name in ("winload.efi", "winload.exe"):
+        rc, _out = run(["ntfsls", "-a", "-p", "/Windows/System32",
+                        part_dev], check=False)
+        if rc == 0 and name in _out:
+            return True
+    return False
+
+
+def ntfs_state_refusal(code):
+    if code == 14:
+        return ("the Windows partition is hibernated (Fast Startup). "
+                "Boot Windows, disable Fast Startup (Control Panel > "
+                "Power Options > Choose what the power buttons do > "
+                "uncheck 'Turn on fast startup'), shut down fully, "
+                "then re-run the installer. Nothing was modified.")
+    return ("the Windows NTFS volume was not cleanly unmounted "
+            "(dirty). Boot Windows, let it check/repair the disk "
+            "(chkdsk), disable Fast Startup, shut down fully, then "
+            "re-run the installer. Nothing was modified.")
+
+
+def ntfs_preflight(part_dev):
+    """Hibernation/dirty gate + ntfsresize minimum. Returns the
+    minimum NTFS size in bytes. Raises InstallError on refusal."""
+    rc, out = run(["ntfs-3g.probe", "--readwrite", part_dev],
+                  check=False)
+    if rc in (14, 15):
+        raise InstallError(ntfs_state_refusal(rc))
+    if rc != 0:
+        raise InstallError(
+            f"ntfs-3g.probe refused the Windows partition (exit "
+            f"{rc}): {out.strip()[-500:]} — nothing was modified")
+    rc, out = run(["ntfsresize", "--info", part_dev], check=False,
+                  timeout=600)
+    if rc != 0:
+        raise InstallError(
+            "ntfsresize --info failed on the Windows partition: "
+            f"{out.strip()[-800:]} — nothing was modified")
+    mins = [int(m) for m in re.findall(
+        r"(?:might resize at|minimum NTFS volume size is) (\d+) bytes",
+        out)]
+    if not mins:
+        raise InstallError(
+            "could not parse the ntfsresize minimum size; refusing "
+            f"to guess. Output tail: {out.strip()[-500:]}")
+    return max(mins)
+
+
+def plan_alongside(disk, layout, aegis_bytes, encrypt):
+    """Validate an alongside request and compute the exact layout.
+    Pure planning + read-only NTFS preflight; modifies nothing.
+    Returns a plan dict."""
+    gpt = layout["gpt"]
+    sector = gpt["sector"]
+    align = max(1, MIB // sector)
+    need = allocation_required_bytes(encrypt)
+    if aegis_bytes < need:
+        raise InstallError(
+            f"AegisOS size {aegis_bytes / GIB:.1f} GiB is too small: "
+            f"about {need / GIB:.1f} GiB minimum for the rootfs"
+            + (" plus LUKS /boot" if encrypt else "")
+            + " and margin")
+    # Pick the real Windows system partition (has \Windows\System32).
+    # A BitLocker *data* partition does not block us; a BitLocker
+    # Windows system partition does (we cannot shrink what we cannot
+    # read, and there is no plain Windows partition to shrink).
+    win = None
+    bitlocker_seen = None
+    unsafe_seen = None
+    for cand in layout["candidates"]:
+        if is_bitlocker(cand["path"]):
+            bitlocker_seen = bitlocker_seen or cand
+            continue
+        # ntfsls cannot inspect a hibernated volume, so probe first:
+        # a hibernated candidate is remembered and reported as such
+        # (not as "no Windows found") if no clean Windows partition
+        # turns up.
+        rc, _out = run(["ntfs-3g.probe", "--readwrite", cand["path"]],
+                       check=False)
+        if rc in (14, 15):
+            unsafe_seen = unsafe_seen or (rc, cand)
+            continue
+        has = ntfs_has_windows(cand["path"])
+        if has:
+            win = cand
+            break
+        if has is None and win is None:
+            win = cand      # no ntfsls: fall back to largest NTFS
+    if win is None and unsafe_seen is not None:
+        raise InstallError(ntfs_state_refusal(unsafe_seen[0]))
+    if win is None and bitlocker_seen is not None:
+        raise InstallError(
+            f"{bitlocker_seen['path']} is BitLocker-encrypted and "
+            "no unencrypted Windows system partition was found. "
+            "Alongside install does not support BitLocker: decrypt "
+            "the drive in Windows first (or use a separate disk). "
+            "Nothing was modified.")
+    if win is None:
+        raise InstallError(
+            "no NTFS partition containing \\Windows\\System32 was "
+            "found — this does not look like a Windows system disk. "
+            "Nothing was modified.")
+    layout["windows"] = win
+    # Hibernated/dirty gate applies even when no shrink is needed:
+    # a hibernated Windows resuming later must not meet a changed
+    # partition table. This also yields the ntfsresize minimum.
+    minimum = ntfs_preflight(win["path"])
+    alloc_sectors = ((aegis_bytes + sector - 1) // sector)
+    alloc_sectors = ((alloc_sectors + align - 1) // align) * align
+
+    extents = free_extents(gpt)
+    # Prefer existing unallocated space: no shrink at all.
+    for start, end in sorted(extents, key=lambda e: -(e[1] - e[0])):
+        if end - start + 1 >= alloc_sectors:
+            return {"mode": "alongside", "shrink": False,
+                    "windows": win, "esp": layout["esp"], "gpt": gpt,
+                    "alloc_start": start,
+                    "alloc_sectors": alloc_sectors,
+                    "aegis_bytes": alloc_sectors * sector}
+    # Otherwise shrink Windows. Free space immediately after the
+    # Windows partition counts toward the allocation.
+    nxt = min([p["start"] for p in gpt["partitions"]
+               if p["start"] > win["end"]]
+              + [gpt["last_usable"] + 1])
+    free_after = max(0, nxt - (win["end"] + 1))
+    shrink_sectors = alloc_sectors - free_after
+    if shrink_sectors <= 0:
+        # Raw gap is big enough but 1 MiB alignment ate the slack;
+        # shrink by the alignment difference so the allocation can
+        # start aligned right after the shrunk Windows partition.
+        shrink_sectors = align
+    win_bytes = win["size_sectors"] * sector
+    new_win_bytes = win_bytes - shrink_sectors * sector
+    if new_win_bytes < minimum + NTFS_MARGIN:
+        max_aegis = win_bytes - (minimum + NTFS_MARGIN) \
+            + free_after * sector
+        raise InstallError(
+            f"Windows partition {win['path']} is too full for that "
+            f"shrink: it is {win_bytes / GIB:.1f} GiB, ntfsresize "
+            f"minimum is {minimum / GIB:.1f} GiB plus a "
+            f"{NTFS_MARGIN / GIB:.0f} GiB safety margin, so AegisOS "
+            f"can take at most about {max(0, max_aegis) / GIB:.1f} "
+            "GiB here. Free up space in Windows or choose a smaller "
+            "AegisOS size. Nothing was modified.")
+    return {"mode": "alongside", "shrink": shrink_sectors > 0,
+            "windows": win, "esp": layout["esp"], "gpt": gpt,
+            "alloc_start": win["end"] + 1 - shrink_sectors,
+            "alloc_sectors": alloc_sectors,
+            "aegis_bytes": alloc_sectors * sector,
+            "new_win_bytes": new_win_bytes,
+            "ntfs_minimum": minimum}
 
 
 # --- prompts / input ---------------------------------------------------------
@@ -291,7 +645,62 @@ def gather(args):
         print("Disks on this machine:")
         for line in list_candidate_disks(args.encrypt):
             print(line)
-        cfg["disk"] = input("Target disk (whole disk will be ERASED): ").strip()
+        cfg["disk"] = input("Target disk: ").strip()
+    cfg["disk"] = os.path.realpath(cfg["disk"])
+
+    # Mode: whole-disk erase, or Ubuntu-style alongside Windows.
+    cfg["mode"] = "alongside" if args.alongside else "whole"
+    cfg["aegis_bytes"] = None
+    cfg["layout"] = None
+    if args.aegis_size_gb is not None:
+        if args.aegis_size_gb <= 0:
+            die("--aegis-size-gb must be positive", 2)
+        cfg["aegis_bytes"] = int(args.aegis_size_gb * GIB)
+    layout = None
+    try:
+        layout = detect_windows(cfg["disk"])
+    except InstallError:
+        layout = None
+    cfg["layout"] = layout
+    if cfg["mode"] == "alongside" and layout is None:
+        die(f"--alongside: no GPT/UEFI Windows installation detected "
+            f"on {cfg['disk']} (need an ESP with Microsoft boot files "
+            "plus an NTFS Windows partition; MBR disks are not "
+            "supported for alongside install)", 2)
+    if interactive and not args.alongside and not args.whole_disk \
+            and layout is not None:
+        win = layout["windows"]
+        win_gib = win["size_sectors"] * layout["gpt"]["sector"] / GIB
+        print(f"Windows detected on {cfg['disk']} "
+              f"(Windows partition {win['path']}, {win_gib:.1f} GiB).")
+        print("  1) Install AegisOS alongside Windows (dual-boot; "
+              "Windows partition is shrunk, or free space is used)")
+        print("  2) Erase the whole disk and install only AegisOS")
+        choice = input("Choice [1]: ").strip() or "1"
+        if choice == "1":
+            cfg["mode"] = "alongside"
+        elif choice == "2":
+            cfg["mode"] = "whole"
+        else:
+            die(f"invalid choice: {choice!r}", 2)
+    if cfg["mode"] == "alongside" and cfg["aegis_bytes"] is None:
+        if not interactive:
+            die("--aegis-size-gb is required with --alongside in "
+                "non-interactive mode", 2)
+        win = layout["windows"]
+        win_gib = win["size_sectors"] * layout["gpt"]["sector"] / GIB
+        minimum = allocation_required_bytes(False) / GIB
+        default = max(32, int(minimum) + 8)
+        print(f"Windows partition is {win_gib:.1f} GiB. AegisOS "
+              f"needs at least about {minimum:.0f} GiB "
+              "(+1 GiB more if you encrypt).")
+        print("BACK UP YOUR WINDOWS DATA FIRST — shrinking a "
+              "partition is never risk-free.")
+        raw = input(f"Space for AegisOS in GiB [{default}]: ").strip()
+        try:
+            cfg["aegis_bytes"] = int(float(raw or default) * GIB)
+        except ValueError:
+            die(f"invalid size: {raw!r}", 2)
 
     cfg["user"] = args.user
     if not cfg["user"]:
@@ -364,13 +773,16 @@ def gather(args):
 
 # --- tooling preflight --------------------------------------------------------
 
-def missing_tools(encrypt):
+def missing_tools(encrypt, alongside=False):
     need_cmds = ["sfdisk", "mkfs.ext4", "mkfs.vfat", "rsync", "blkid", "zstd",
                  "wipefs", "blockdev", "grub-install", "update-grub",
                  "update-initramfs", "efibootmgr", "useradd", "userdel",
                  "chpasswd", "ssh-keygen"]
     if encrypt:
         need_cmds.append("cryptsetup")
+    if alongside:
+        need_cmds += ["sgdisk", "ntfsresize", "ntfs-3g.probe",
+                      "ntfsls", "os-prober"]
     missing = [c for c in need_cmds if not shutil.which(c)]
     if not os.path.isdir("/usr/lib/grub/i386-pc"):
         missing.append("grub-pc-bin modules")
@@ -382,8 +794,8 @@ def missing_tools(encrypt):
     return missing
 
 
-def ensure_tools(encrypt):
-    missing = missing_tools(encrypt)
+def ensure_tools(encrypt, alongside=False):
+    missing = missing_tools(encrypt, alongside)
     if not missing:
         print("installer tools: all present")
         return
@@ -391,8 +803,10 @@ def ensure_tools(encrypt):
             "grub-pc-bin", "grub-efi-amd64-bin", "efibootmgr"]
     if encrypt:
         pkgs += ["cryptsetup", "cryptsetup-initramfs"]
+    if alongside:
+        pkgs += ["gdisk", "ntfs-3g", "os-prober"]
     print(f"installer tools missing ({', '.join(missing)}) — "
-          "installing packages first (nothing has been wiped): "
+          "installing packages first (target disk not modified yet): "
           + " ".join(pkgs))
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     try:
@@ -405,14 +819,14 @@ def ensure_tools(encrypt):
     except (InstallError, subprocess.TimeoutExpired) as e:
         raise InstallError(
             "could not install the missing installer tools (network "
-            f"available?): {e}\nAborting BEFORE wiping anything. "
+            f"available?): {e}\nAborting BEFORE modifying the target disk. "
             "Connect to a network and re-run, or use a newer AegisOS "
             "image that bakes the tools in.")
-    still = missing_tools(encrypt)
+    still = missing_tools(encrypt, alongside)
     if still:
         raise InstallError(
             f"installer tools still missing after apt install: "
-            f"{', '.join(still)} — aborting BEFORE wiping anything")
+            f"{', '.join(still)} — aborting BEFORE modifying the target disk")
     print("installer tools: installed")
 
 
@@ -446,6 +860,133 @@ def partition(disk, encrypt):
     else:
         raise InstallError(f"partition devices did not appear: {parts}")
     return parts  # [biosboot, esp, (boot), root]
+
+
+def _reread_partitions(disk, parts):
+    run(["blockdev", "--rereadpt", disk], check=False)
+    if shutil.which("udevadm"):
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+    for _ in range(50):
+        if all(os.path.exists(p) for p in parts):
+            return
+        time.sleep(0.2)
+    raise InstallError(f"partition devices did not appear: {parts}")
+
+
+def prepare_alongside(disk, cfg, plan):
+    """Shrink Windows if planned and create AegisOS partitions in
+    the freed/existing space. Existing partitions (ESP, MSR,
+    recovery, ...) are preserved; only the Windows partition entry
+    changes size, with start/type/name/UUID/attributes kept."""
+    encrypt = cfg["encrypt"]
+    gpt = plan["gpt"]
+    sector = gpt["sector"]
+    win = plan["windows"]
+    alloc_start = plan["alloc_start"]
+    alloc_sectors = plan["alloc_sectors"]
+    boot_sectors = (GIB // sector) if encrypt else 0
+    root_start = alloc_start + boot_sectors
+    root_end = alloc_start + alloc_sectors - 1
+
+    ops = []
+    if plan["shrink"]:
+        new_win_sectors = plan["new_win_bytes"] // sector
+        new_win_end = win["start"] + new_win_sectors - 1
+        n = win["number"]
+        ops += [f"--delete={n}",
+                f"--new={n}:{win['start']}:{new_win_end}",
+                f"--typecode={n}:{win['type']}",
+                f"--change-name={n}:{win['name']}",
+                f"--partition-guid={n}:{win['uuid']}"]
+        if win["attrs"]:
+            ops.append(f"--attributes={n}:=:{win['attrs']:016x}")
+    if encrypt:
+        ops += [f"--new=0:{alloc_start}:{root_start - 1}",
+                f"--typecode=0:{LINUXFS_GUID}",
+                "--change-name=0:AegisOS boot"]
+    ops += [f"--new=0:{root_start}:{root_end}",
+            f"--typecode=0:{LUKS_GUID if encrypt else LINUXFS_GUID}",
+            "--change-name=0:AegisOS root" + (" (LUKS)" if encrypt else "")]
+
+    # Pretend the whole table edit first: if sgdisk objects, nothing
+    # has been modified yet (NTFS not shrunk either).
+    rc, out = run(["sgdisk", "-a", "1", "-P"] + ops + [disk],
+                  check=False, timeout=120)
+    if rc != 0:
+        raise InstallError(
+            "sgdisk rejected the planned partition-table edit; "
+            f"nothing was modified:\n{out.strip()[-1000:]}")
+
+    if plan["shrink"]:
+        print(f"shrinking Windows partition {win['path']} from "
+              f"{win['size_sectors'] * sector / GIB:.1f} GiB to "
+              f"{plan['new_win_bytes'] / GIB:.1f} GiB "
+              "(ntfsresize test run first) ...", flush=True)
+        rc, out = run(["ntfsresize", "--force", "--no-action",
+                       "--size", str(plan["new_win_bytes"]),
+                       win["path"]], check=False, timeout=1800)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError(
+                "ntfsresize test run failed; nothing was modified")
+        rc, out = run(["ntfsresize", "--force",
+                       "--size", str(plan["new_win_bytes"]),
+                       win["path"]], check=False, timeout=1800)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError(
+                "ntfsresize failed during the real shrink. Do NOT "
+                "boot Windows until its filesystem is checked; "
+                "re-running the installer or expanding the NTFS "
+                "volume back with ntfsresize may be needed.")
+    else:
+        print("using existing unallocated space — Windows "
+              "partition will not be shrunk", flush=True)
+
+    print("updating partition table (existing partitions "
+          "preserved) ...", flush=True)
+    rc, out = run(["sgdisk", "-a", "1"] + ops + [disk],
+                  check=False, timeout=120)
+    print(out[-2000:])
+    if rc != 0:
+        raise InstallError(
+            "sgdisk failed updating the partition table"
+            + (" AFTER the NTFS filesystem was shrunk — the "
+               "Windows partition entry is still its old size, so "
+               "Windows should still boot; do not retry blindly"
+               if plan["shrink"] else " — nothing was modified"))
+    run(["sync"])
+
+    after = read_gpt(disk)
+    if not after:
+        raise InstallError("could not re-read GPT after partitioning")
+    before = {p["number"]: p for p in gpt["partitions"]}
+    after_by_num = {p["number"]: p for p in after["partitions"]}
+    for num, old in before.items():
+        new = after_by_num.get(num)
+        if new is None:
+            raise InstallError(
+                f"existing partition {num} vanished after table edit")
+        for key in ("type", "uuid", "start", "name", "attrs"):
+            if new[key] != old[key]:
+                raise InstallError(
+                    f"existing partition {num} changed {key}: "
+                    f"{old[key]!r} -> {new[key]!r}")
+        if num != win["number"] and new["end"] != old["end"]:
+            raise InstallError(
+                f"existing partition {num} changed size unexpectedly")
+    def find_part(start):
+        for p in after["partitions"]:
+            if p["start"] == start and p["number"] not in before:
+                return p["path"]
+        raise InstallError(
+            f"new AegisOS partition at sector {start} not found")
+    boot_part = find_part(alloc_start) if encrypt else None
+    root_part = find_part(root_start)
+    esp = plan["esp"]["path"]
+    _reread_partitions(disk, [esp, root_part]
+                       + ([boot_part] if boot_part else []))
+    return esp, boot_part, root_part
 
 
 def blkid_uuid(dev):
@@ -564,12 +1105,16 @@ def configure_target(cfg, uuids):
             os.unlink(link)
 
     # GRUB defaults (serial console kept: VM/serial access still works)
-    write_file(f"{t}/etc/default/grub",
-               'GRUB_DEFAULT=0\n'
-               'GRUB_TIMEOUT=5\n'
-               'GRUB_DISTRIBUTOR="AegisOS"\n'
-               'GRUB_CMDLINE_LINUX_DEFAULT="splash"\n'
-               'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"\n')
+    grub_defaults = (
+        'GRUB_DEFAULT=0\n'
+        'GRUB_TIMEOUT=5\n'
+        'GRUB_DISTRIBUTOR="AegisOS"\n'
+        'GRUB_CMDLINE_LINUX_DEFAULT="splash"\n'
+        'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"\n')
+    if cfg.get("mode") == "alongside":
+        # Dual-boot: let update-grub/os-prober add Windows.
+        grub_defaults += 'GRUB_DISABLE_OS_PROBER=false\n'
+    write_file(f"{t}/etc/default/grub", grub_defaults)
     # no stale resume device
     resume = f"{t}/etc/initramfs-tools/conf.d/resume"
     write_file(resume, "RESUME=none\n")
@@ -578,17 +1123,27 @@ def configure_target(cfg, uuids):
 def install(cfg):
     disk = os.path.realpath(cfg["disk"])
     encrypt = cfg["encrypt"]
-    ensure_tools(encrypt)
-    # Re-validate after apt (mounts could have changed); still pre-wipe.
-    validate_disk(disk, encrypt)
-
-    print(f"partitioning {disk} (GPT, whole disk) ...", flush=True)
-    parts = partition(disk, encrypt)
-    esp = parts[1]
-    boot_part = parts[2] if encrypt else None
-    root_part = parts[3] if encrypt else parts[2]
-
-    run(["mkfs.vfat", "-F", "32", "-n", "AEGIS_EFI", esp])
+    alongside = cfg.get("mode") == "alongside"
+    ensure_tools(encrypt, alongside)
+    # Re-validate after apt (mounts could have changed); still before
+    # the target disk is modified in either mode.
+    if alongside:
+        validate_disk_basic(disk)
+        layout = detect_windows(disk)
+        if layout is None:
+            raise InstallError(
+                f"no GPT/UEFI Windows installation detected on {disk}")
+        plan = plan_alongside(disk, layout, cfg["aegis_bytes"], encrypt)
+        cfg["plan"] = plan
+        esp, boot_part, root_part = prepare_alongside(disk, cfg, plan)
+    else:
+        validate_disk(disk, encrypt)
+        print(f"partitioning {disk} (GPT, whole disk) ...", flush=True)
+        parts = partition(disk, encrypt)
+        esp = parts[1]
+        boot_part = parts[2] if encrypt else None
+        root_part = parts[3] if encrypt else parts[2]
+        run(["mkfs.vfat", "-F", "32", "-n", "AEGIS_EFI", esp])
     uuids = {"esp": blkid_uuid(esp)}
     luks_open = False
     mounted = []
@@ -624,9 +1179,14 @@ def install(cfg):
 
         print("copying rootfs (rsync, preserving hardlinks/xattrs/ACLs) ...",
               flush=True)
+        # /boot/efi excluded: the target ESP is mounted there, and
+        # rsyncing the installer session's own ESP contents onto it
+        # would overwrite existing fallback/Microsoft-adjacent
+        # files in alongside mode.
         excludes = ["/proc/*", "/sys/*", "/dev/*", "/run/*", "/tmp/*",
                     "/mnt/*", "/media/*", "/var/lib/aegis/update/*",
-                    "/swapfile", "/swap.img", "/lost+found"]
+                    "/boot/efi/*", "/swapfile", "/swap.img",
+                    "/lost+found"]
         args = ["rsync", "-aAXHS", "--numeric-ids"]
         for e in excludes:
             args.append(f"--exclude={e}")
@@ -660,35 +1220,138 @@ def install(cfg):
         if rc != 0:
             raise InstallError("update-initramfs failed in target")
 
-        print("installing GRUB (UEFI + BIOS) ...", flush=True)
-        rc, out = chroot_run(
-            ["grub-install", "--target=x86_64-efi",
-             "--efi-directory=/boot/efi", "--bootloader-id=AegisOS",
-             "--removable", "--recheck"], check=False, timeout=300)
-        print(out[-2000:])
-        if rc != 0:
-            raise InstallError("grub-install (UEFI removable) failed")
-        if os.path.isdir("/sys/firmware/efi"):
+        if alongside:
+            print("installing GRUB (UEFI, existing ESP reused — "
+                  "Microsoft files untouched) ...", flush=True)
+            efi_runtime = os.path.isdir("/sys/firmware/efi")
+            # Debian's grub-install also writes the removable
+            # fallback EFI/BOOT/BOOTX64.EFI even without
+            # --removable (proven in QEMU). An existing fallback
+            # may be Microsoft/vendor-owned and must stay
+            # byte-identical, so save it now and restore it after.
+            esp_root = f"{TARGET}/boot/efi"
+            fallback_path = None
+            fallback_bytes = None
+            efi_dir = _find_child_ci(esp_root, "EFI")
+            boot_dir = (_find_child_ci(efi_dir, "BOOT")
+                        if efi_dir else None)
+            if boot_dir:
+                fallback_path = _find_child_ci(boot_dir, "BOOTX64.EFI")
+            if fallback_path and os.path.isfile(fallback_path):
+                with open(fallback_path, "rb") as f:
+                    fallback_bytes = f.read()
+            grub_args = ["grub-install", "--target=x86_64-efi",
+                         "--efi-directory=/boot/efi",
+                         "--bootloader-id=AegisOS", "--recheck"]
+            if not efi_runtime:
+                grub_args.append("--no-nvram")
+            rc, out = chroot_run(grub_args, check=False, timeout=300)
+            print(out[-2000:])
+            if rc != 0:
+                raise InstallError("grub-install (UEFI alongside) failed")
+            if fallback_bytes is not None:
+                with open(fallback_path, "wb") as f:
+                    f.write(fallback_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                print("existing EFI/BOOT/BOOTX64.EFI preserved "
+                      "byte-identical")
+            if not efi_runtime:
+                print("warning: this installer session did not boot "
+                      "via UEFI, so no NVRAM boot entry could be "
+                      "created. EFI/AegisOS/grubx64.efi is installed "
+                      "on the ESP; select it in the firmware boot "
+                      "menu (or boot the installer via UEFI and "
+                      "re-run). Existing EFI/BOOT/BOOTX64.EFI was "
+                      "left untouched.")
+            # Removable fallback only when it does not already exist:
+            # an existing BOOTX64.EFI may be Microsoft/vendor-owned
+            # and must stay byte-identical.
+            boot_fallback = f"{TARGET}/boot/efi/EFI/BOOT/BOOTX64.EFI"
+            if not os.path.exists(boot_fallback):
+                rc, out = chroot_run(
+                    ["grub-install", "--target=x86_64-efi",
+                     "--efi-directory=/boot/efi",
+                     "--bootloader-id=AegisOS", "--removable",
+                     "--recheck"], check=False, timeout=300)
+                print(out[-2000:])
+                if rc != 0:
+                    print("warning: removable fallback install failed; "
+                          "the AegisOS NVRAM entry is the boot path")
+        else:
+            print("installing GRUB (UEFI + BIOS) ...", flush=True)
             rc, out = chroot_run(
                 ["grub-install", "--target=x86_64-efi",
                  "--efi-directory=/boot/efi", "--bootloader-id=AegisOS",
-                 "--recheck"], check=False, timeout=300)
+                 "--removable", "--recheck"], check=False, timeout=300)
             print(out[-2000:])
             if rc != 0:
-                print("warning: could not create the UEFI NVRAM boot "
-                      "entry; the removable fallback "
-                      "(EFI/BOOT/BOOTX64.EFI) is installed and boots "
-                      "without it")
-        rc, out = chroot_run(
-            ["grub-install", "--target=i386-pc", "--recheck", disk],
-            check=False, timeout=300)
-        print(out[-2000:])
-        if rc != 0:
-            raise InstallError("grub-install (BIOS) failed")
+                raise InstallError("grub-install (UEFI removable) failed")
+            if os.path.isdir("/sys/firmware/efi"):
+                rc, out = chroot_run(
+                    ["grub-install", "--target=x86_64-efi",
+                     "--efi-directory=/boot/efi",
+                     "--bootloader-id=AegisOS", "--recheck"],
+                    check=False, timeout=300)
+                print(out[-2000:])
+                if rc != 0:
+                    print("warning: could not create the UEFI NVRAM "
+                          "boot entry; the removable fallback "
+                          "(EFI/BOOT/BOOTX64.EFI) is installed and "
+                          "boots without it")
+            rc, out = chroot_run(
+                ["grub-install", "--target=i386-pc", "--recheck", disk],
+                check=False, timeout=300)
+            print(out[-2000:])
+            if rc != 0:
+                raise InstallError("grub-install (BIOS) failed")
         rc, out = chroot_run(["update-grub"], check=False, timeout=600)
         print(out[-2000:])
         if rc != 0:
             raise InstallError("update-grub failed in target")
+        if alongside:
+            cfg_path = f"{TARGET}/boot/grub/grub.cfg"
+            grub_cfg = open(cfg_path, errors="replace").read() \
+                if os.path.exists(cfg_path) else ""
+            if "bootmgfw.efi" not in grub_cfg.lower():
+                # os-prober found nothing (e.g. it could not mount
+                # the ESP in the chroot). Add an explicit chainload
+                # entry for the detected Microsoft boot manager.
+                print("os-prober added no Windows entry; adding an "
+                      "explicit Windows Boot Manager chainload entry")
+                custom = f"{TARGET}/etc/grub.d/40_custom"
+                with open(custom, "a") as f:
+                    f.write(
+                        '\nmenuentry "Windows Boot Manager" {\n'
+                        '    insmod part_gpt\n'
+                        '    insmod fat\n'
+                        f'    search --no-floppy --fs-uuid '
+                        f'--set=root {uuids["esp"]}\n'
+                        '    chainloader '
+                        '/EFI/Microsoft/Boot/bootmgfw.efi\n'
+                        '}\n')
+                os.chmod(custom, 0o755)
+                rc, out = chroot_run(["update-grub"], check=False,
+                                     timeout=600)
+                print(out[-2000:])
+                grub_cfg = open(cfg_path, errors="replace").read() \
+                    if os.path.exists(cfg_path) else ""
+                if rc != 0 or "bootmgfw.efi" not in grub_cfg.lower():
+                    raise InstallError(
+                        "GRUB menu has no Windows Boot Manager entry "
+                        "after os-prober + explicit chainload fallback")
+            # Final guard: whatever the GRUB tooling touched, the
+            # pre-existing removable fallback leaves byte-identical.
+            if fallback_bytes is not None:
+                with open(fallback_path, "wb") as f:
+                    f.write(fallback_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                with open(fallback_path, "rb") as f:
+                    if f.read() != fallback_bytes:
+                        raise InstallError(
+                            "could not preserve existing "
+                            "EFI/BOOT/BOOTX64.EFI byte-identical")
 
         run(["sync"])
     finally:
@@ -698,23 +1361,51 @@ def install(cfg):
             run(["cryptsetup", "close", LUKS_NAME], check=False)
 
     print()
-    print(f"AegisOS installed on {disk}.")
+    if alongside:
+        plan = cfg["plan"]
+        print(f"AegisOS installed alongside Windows on {disk} "
+              f"({plan['aegis_bytes'] / GIB:.1f} GiB).")
+        print("  Windows:  partition "
+              + ("shrunk with ntfsresize; first Windows boot may "
+                 "run a disk check — let it finish"
+                 if plan["shrink"] else
+                 "not shrunk (existing free space used)")
+              + "; GRUB menu has AegisOS + Windows Boot Manager")
+    else:
+        print(f"AegisOS installed on {disk}.")
     print(f"  user:     {cfg['user']} (sudo; root locked, analyst removed)")
     print(f"  hostname: {cfg['hostname']}   timezone: {cfg['timezone']}")
     print(f"  root:     {'LUKS2-encrypted' if encrypt else 'unencrypted'}"
-          " ext4; ESP + BIOS GRUB both installed")
+          " ext4; "
+          + ("existing ESP reused, UEFI GRUB installed"
+             if alongside else "ESP + BIOS GRUB both installed"))
     print("  lab:      OFF by default (aegis-lab --enable to start it)")
-    print("Shut down (sudo poweroff), make this disk the boot disk, "
-          "and boot it.")
+    if alongside:
+        print("Shut down (sudo poweroff) and boot this disk via UEFI; "
+              "choose AegisOS or Windows Boot Manager in GRUB. "
+              "Secure Boot must stay off.")
+    else:
+        print("Shut down (sudo poweroff), make this disk the boot "
+              "disk, and boot it.")
 
 
 def main():
     ap = argparse.ArgumentParser(
         prog="aegis-install",
-        description="Guided whole-disk installer for AegisOS. "
-                    "Passwords come from the environment or a file, "
-                    "never argv.")
+        description="Guided installer for AegisOS (whole-disk erase "
+                    "or install alongside Windows). Passwords come "
+                    "from the environment or a file, never argv.")
     ap.add_argument("--disk", help="target whole disk, e.g. /dev/sdb")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--alongside", action="store_true",
+                      help="install alongside Windows (dual-boot): "
+                           "shrink the Windows NTFS partition or use "
+                           "existing free space; reuse the ESP")
+    mode.add_argument("--whole-disk", action="store_true",
+                      help="erase the whole target disk (default when "
+                           "no Windows is detected / non-interactive)")
+    ap.add_argument("--aegis-size-gb", type=float, default=None,
+                    help="GiB to allocate to AegisOS in alongside mode")
     ap.add_argument("--user", help="username for the installed system")
     ap.add_argument("--hostname")
     ap.add_argument("--timezone", help="zoneinfo name, e.g. Asia/Kolkata")
@@ -724,7 +1415,7 @@ def main():
     enc.add_argument("--no-encrypt", dest="encrypt", action="store_false",
                      help="plain ext4 root")
     ap.add_argument("--yes", action="store_true",
-                    help="skip the typed ERASE confirmation "
+                    help="skip the typed confirmation "
                          "(automation only)")
     ap.add_argument("--password-file",
                     help="file containing the user password")
@@ -736,19 +1427,59 @@ def main():
         die("needs root — run: sudo aegis-install", 2)
 
     cfg = gather(args)
+    alongside = cfg.get("mode") == "alongside"
+    plan = None
     try:
-        node, size = validate_disk(cfg["disk"], cfg["encrypt"])
+        if alongside:
+            node, size = validate_disk_basic(cfg["disk"])
+            # Tools + read-only NTFS preflight BEFORE the summary, so
+            # BitLocker/hibernation/too-full refusals happen before
+            # the user is asked to confirm anything.
+            ensure_tools(cfg["encrypt"], alongside=True)
+            layout = detect_windows(cfg["disk"])
+            if layout is None:
+                raise InstallError(
+                    f"no GPT/UEFI Windows installation detected on "
+                    f"{cfg['disk']}")
+            plan = plan_alongside(cfg["disk"], layout,
+                                  cfg["aegis_bytes"], cfg["encrypt"])
+            cfg["plan"] = plan
+        else:
+            node, size = validate_disk(cfg["disk"], cfg["encrypt"])
     except InstallError as e:
         die(str(e), 2)
     cfg["disk"] = os.path.realpath(cfg["disk"])
 
     print()
-    print("Install summary — the ENTIRE target disk will be erased:")
-    print(f"  target:   {cfg['disk']} ({size / 1024**3:.1f} GiB"
-          f"{', ' + node['model'].strip() if node.get('model') else ''})")
-    print(f"  layout:   GPT, 512 MiB ESP"
-          + (", 1 GiB /boot, LUKS2 root" if cfg["encrypt"]
-             else ", ext4 root"))
+    if alongside:
+        win = plan["windows"]
+        sector = plan["gpt"]["sector"]
+        print("Install summary — dual-boot alongside Windows:")
+        print(f"  target:   {cfg['disk']} ({size / GIB:.1f} GiB"
+              f"{', ' + node['model'].strip() if node.get('model') else ''})")
+        print(f"  Windows:  {win['path']} "
+              f"{win['size_sectors'] * sector / GIB:.1f} GiB"
+              + (f" -> {plan['new_win_bytes'] / GIB:.1f} GiB "
+                 "(NTFS shrink; other partitions untouched)"
+                 if plan["shrink"] else
+                 " (unchanged; existing free space used)"))
+        print(f"  AegisOS:  {plan['aegis_bytes'] / GIB:.1f} GiB"
+              + (" (1 GiB /boot + LUKS2 root)" if cfg["encrypt"]
+                 else " (ext4 root)")
+              + "; existing ESP reused, Microsoft files kept")
+        print("  WARNING:  back up your Windows data first. "
+              "Shrinking is never risk-free; first Windows boot "
+              "may run a disk check. Secure Boot must be off.")
+        phrase = (f"SHRINK {cfg['disk']}" if plan["shrink"]
+                  else f"INSTALL ALONGSIDE {cfg['disk']}")
+    else:
+        print("Install summary — the ENTIRE target disk will be erased:")
+        print(f"  target:   {cfg['disk']} ({size / GIB:.1f} GiB"
+              f"{', ' + node['model'].strip() if node.get('model') else ''})")
+        print(f"  layout:   GPT, 512 MiB ESP"
+              + (", 1 GiB /boot, LUKS2 root" if cfg["encrypt"]
+                 else ", ext4 root"))
+        phrase = f"ERASE {cfg['disk']}"
     print(f"  user:     {cfg['user']} (sudo)")
     print(f"  hostname: {cfg['hostname']}   timezone: {cfg['timezone']}")
     print(f"  encrypt:  {'yes (LUKS2)' if cfg['encrypt'] else 'no'}")
@@ -756,8 +1487,8 @@ def main():
         if not sys.stdin.isatty():
             die("confirmation required but stdin is not a terminal; "
                 "pass --yes for automation", 2)
-        typed = input(f"Type ERASE {cfg['disk']} to continue: ").strip()
-        if typed != f"ERASE {cfg['disk']}":
+        typed = input(f"Type {phrase} to continue: ").strip()
+        if typed != phrase:
             die("confirmation did not match — nothing was touched", 2)
     try:
         install(cfg)
