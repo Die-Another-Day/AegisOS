@@ -1,47 +1,58 @@
 #!/usr/bin/env python3
-"""aegis-update — full-image updater for AegisOS.
+"""aegis-update — in-place updater for AegisOS.
 
-  aegis-update          same as `check`
-  aegis-update check    installed version vs latest GitHub release
-  aegis-update apply    fetch the latest full image and stop with
-                        flashing instructions (as root)
+  aegis-update            same as `check`
+  aegis-update check      Debian updates + installed version vs latest
+                          GitHub release
+  aegis-update apply      (root) Debian apt updates, then the AegisOS
+                          update: a signed patch bundle in place when
+                          the release carries one for this version,
+                          otherwise the streamed full image + STOP
+  aegis-update rollback   (root) restore the most recent patch backup
 
-The updater downloads the release's full image — the split
-`aegis-v<major>.img.xz.part-*` assets plus `SHA256SUMS.txt` — and
-stages it at /var/lib/aegis/update/<tag>/aegis-v<major>.img.xz. The
-major version comes from the release tag (v6.0.0 -> v6), so a v5
-system can fetch a v6 image. It never writes to the disk the running
-system booted from; the new image has to be flashed to USB or
-attached as a new VM disk (instructions are printed).
+How `apply` works — like a real Linux/Windows updater:
 
-How the download works — like a real Linux/Windows updater. The old
-code downloaded every part, kept them all, and only then combined
-them into the .xz, which needed twice the download size on disk
-(parts + reassembled file side by side):
+  1. Debian packages: `apt-get update`, then a non-interactive
+     `apt-get upgrade` (existing conffiles kept). If apt fails (mirror
+     unreachable, ...), apply WARNS and continues with the AegisOS
+     step — a broken Debian mirror must not block a signed AegisOS
+     security patch, and vice versa the warning is printed loudly in
+     the summary so it is never silent. Reboot-needed is reported
+     (/var/run/reboot-required). Apt updates are NOT rolled back by
+     `rollback` (Debian packages have no general downgrade path).
+  2. AegisOS patch bundle: if the latest release carries
+     `<tag>-patch.tar.gz` whose manifest from_version matches the
+     installed version, it is applied IN PLACE: the Ed25519 signature
+     over manifest.json is verified against the public key baked into
+     this file, every file hash is verified, paths must be on the
+     allowlist (no traversal, no absolute escapes, no setuid modes),
+     replaced/deleted files are backed up to
+     /var/lib/aegis/backup/<old-version>/, files are swapped in,
+     post_apply commands run through a strict allowlist (systemctl
+     restart/reload of aegis*.service only), and /etc/aegis-version
+     is written last. ANY failure mid-apply rolls back automatically
+     from the backup. A bad signature or hash is fatal — the bundle
+     is rejected whole, nothing is applied, and there is no silent
+     fallback (tamper evidence must not be papered over).
+  3. Full-image fallback: with no applicable bundle (major jump, or
+     the installed version is not the bundle's from_version), the
+     release's full image is streamed part by part (download,
+     SHA256-verify, append, delete — no combine step), staged at
+     /var/lib/aegis/update/<tag>/, and STOP is printed with flashing
+     instructions. It never writes to the booted disk. An
+     already-staged verified image is resumed, not re-downloaded.
 
-  * Streaming: each part is downloaded, SHA256-verified against
-    SHA256SUMS.txt, appended to the final .xz, and deleted. The
-    final file grows as parts arrive; there is no separate combine
-    step and parts never coexist with the finished file. Peak disk
-    is the final file + one part, so the space guard is
-    total + largest part + 100 MiB slack.
-  * Resume: if the staged .xz already exists and verifies (size
-    matches the release, and its SHA256 matches the hash in the
-    release notes when one is published), `apply` skips the download
-    entirely and just prints STOP again. A partial or corrupt staged
-    file is deleted and the download is redone from scratch.
+Signing key: the Ed25519 public key below verifies patch bundles.
+The private key lives outside the repo with the maintainer and is
+never committed. Rotation = bake a new public key into aegis-update
+and deliver it via bootstrap-update.sh / a full image; bundles signed
+with the old key stop verifying from that point.
 
-Patch bundles are gone. The `aegis-patch/1` bundle machinery
-(`<tag>-patch.tar.gz`, manifest verification, post_apply allowlist,
---bundle/--url flags) was removed 2026-11-24: no patch bundle was
-ever published for any release and no bundle builder was ever built,
-so it was dead code. If a bundle builder is ever built, the
-mechanism can be re-added.
-
-Needs root for `apply` (sudo). `check` works as any user. Network is
-the GitHub API (api.github.com) plus release downloads; with no
-network both commands fail with a clear message instead of a
-traceback. Test hook: AEGIS_API_BASE overrides the API base URL
+Needs root for `apply`/`rollback` (sudo). `check` works as any user
+(as root it refreshes apt lists first; as a normal user it reports
+from the cached lists). Network is the Debian mirrors plus the
+GitHub API; offline, both commands fail with a clear message instead
+of a traceback. Test hook: AEGIS_API_BASE overrides the API base URL
 (default https://api.github.com) — used by the QEMU test rig to point
 at a local fake API, never by normal use.
 """
@@ -52,18 +63,56 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
 
 REPO = "Die-Another-Day/AegisOS"
 API_BASE = os.environ.get("AEGIS_API_BASE", "https://api.github.com")
 VERSION_FILE = "/etc/aegis-version"
 UPDATE_DIR = "/var/lib/aegis/update"
+BACKUP_DIR = "/var/lib/aegis/backup"
 # Images before v5.0.2 shipped with no version file; they are all v5.0.
 DEFAULT_VERSION = "5.0"
 
+# Ed25519 public key verifying patch-bundle manifest signatures.
+# Generated 2026-12-12; private half is held outside the repo by the
+# maintainer (never committed). See the module docstring for rotation.
+PATCH_PUBKEY_PEM = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAbaCIyjDJL+t4jpvx7+fFPisCDWkvx+FJCQFju+ASSd8=
+-----END PUBLIC KEY-----
+"""
+
+# Installed paths a patch bundle may touch. Mirrors the mapping in
+# tools/make-patch.py (which mirrors build-image.sh/setup-v6.sh).
+# Anything else — home directories, kernel, arbitrary system paths —
+# needs a full image, never a patch.
+ALLOWED_PREFIXES = (
+    "/usr/local/bin/",
+    "/usr/local/lib/saral/",
+    "/opt/aegis/",
+    "/usr/share/aegis/",
+)
+ALLOWED_EXACT = (
+    "/usr/local/lib/aegis-server.py",
+    "/usr/local/lib/aegis-colours.py",
+    "/srv/labapp/labapp.py",
+)
+ALLOWED_UNIT_RE = re.compile(r"^/etc/systemd/system/aegis[A-Za-z0-9_.-]*\.service$")
+POST_APPLY_RE = re.compile(
+    r"^systemctl (restart|reload) aegis[A-Za-z0-9_.-]*\.service$")
+
+APT_ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+APT_OPTS = ["-o", "Acquire::Retries=1",
+            "-o", "Acquire::http::Timeout=15",
+            "-o", "Acquire::https::Timeout=15",
+            "-o", "Acquire::ftp::Timeout=15"]
+
 
 class UpdateError(Exception):
-    """A failure inside apply_full_image. Raised instead of exiting so
-    the caller can delete a half-streamed image before dying."""
+    """A failure inside apply. Raised instead of exiting so the caller
+    can clean up (delete a half-streamed image, roll back a patch)
+    before dying."""
 
 
 def die(msg, code=1):
@@ -80,6 +129,14 @@ def read_installed():
         # Missing (pre-5.0.2 image) or unreadable — report the base
         # version rather than crashing; check/apply still work.
         return DEFAULT_VERSION
+
+
+def write_version(v):
+    tmp = VERSION_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(v + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, VERSION_FILE)
 
 
 def version_tuple(v):
@@ -119,6 +176,475 @@ def get_latest_release():
         return None
     return data
 
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(url, dest):
+    # curl with a hard wall-clock limit (covers DNS too). Raises
+    # UpdateError instead of exiting, so the caller can clean up
+    # before dying.
+    try:
+        r = subprocess.run(
+            ["curl", "-fsSL", "--max-time", "300",
+             "-H", "User-Agent: aegis-update",
+             "-o", dest, url],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=330)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise UpdateError(f"download failed ({url}): {e}")
+    if r.returncode != 0:
+        raise UpdateError(f"download failed ({url}): curl exit {r.returncode}")
+
+
+# --- Debian apt updates -----------------------------------------------------
+
+def apt_run(args, timeout):
+    """Run apt-get with bounded network waits, streaming output.
+    Returns the exit code (124 on timeout, 127 if apt-get is missing)."""
+    try:
+        r = subprocess.run(["apt-get"] + APT_OPTS + args, env=APT_ENV,
+                           timeout=timeout)
+        return r.returncode
+    except subprocess.TimeoutExpired:
+        print(f"aegis-update: apt-get {' '.join(args)} timed out "
+              f"after {timeout}s", file=sys.stderr)
+        return 124
+    except OSError as e:
+        print(f"aegis-update: cannot run apt-get: {e}", file=sys.stderr)
+        return 127
+
+
+def apt_upgradable():
+    """(total, security) upgradable package counts from current lists,
+    or None when apt cannot answer. Parses `apt list --upgradable`:
+    'pkg/suite version arch [upgradable from: old]'."""
+    try:
+        r = subprocess.run(["apt", "list", "--upgradable"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=60, env=APT_ENV)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    total = security = 0
+    for line in r.stdout.splitlines():
+        if "[upgradable from:" not in line:
+            continue
+        total += 1
+        suite = line.split("/", 1)[1].split(" ", 1)[0] if "/" in line else ""
+        if "security" in suite:
+            security += 1
+    return total, security
+
+
+def apt_check_lines(refresh):
+    """Human lines for `check`. refresh=True (root) updates lists first."""
+    if refresh:
+        print("Refreshing Debian package lists ...")
+        if apt_run(["update"], timeout=300) != 0:
+            print("Debian updates: could not refresh package lists "
+                  "(mirror unreachable?) — counts below use cached lists.")
+    counts = apt_upgradable()
+    if counts is None:
+        print("Debian updates: unknown (apt could not list upgradable "
+              "packages).")
+        return
+    total, security = counts
+    if total == 0:
+        print("Debian updates: none available.")
+    else:
+        print(f"Debian updates: {total} available ({security} security) "
+              f"— run: sudo aegis-update apply")
+
+
+def apt_apply():
+    """apt-get update + non-interactive upgrade. Returns True on success.
+    Failure is warn-and-continue (see module docstring): the caller
+    still runs the AegisOS step and reports the apt failure loudly."""
+    print("=== Debian package updates (apt) ===")
+    if apt_run(["update"], timeout=300) != 0:
+        print("aegis-update: WARNING apt-get update failed — Debian "
+              "updates skipped this run; continuing with the AegisOS "
+              "update. Re-run apply when the mirror is reachable.",
+              file=sys.stderr)
+        return False
+    counts = apt_upgradable()
+    if counts is not None and counts[0] == 0:
+        print("Debian packages are already up to date.")
+        return True
+    if counts is not None:
+        print(f"Upgrading {counts[0]} Debian package(s) "
+              f"({counts[1]} security) ...")
+    rc = apt_run(["-y", "-o", "Dpkg::Options::=--force-confold",
+                  "upgrade"], timeout=1800)
+    if rc != 0:
+        print(f"aegis-update: WARNING apt-get upgrade failed (exit {rc}) "
+              f"— continuing with the AegisOS update. Fix apt "
+              f"(sudo apt-get -f install) and re-run apply.",
+              file=sys.stderr)
+        return False
+    print("Debian package updates installed.")
+    if os.path.exists("/var/run/reboot-required"):
+        print("NOTE: a reboot is required to finish the Debian updates "
+              "(/var/run/reboot-required).")
+    return True
+
+
+# --- Signed patch bundles ---------------------------------------------------
+
+def path_allowed(path):
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    if ".." in path.split("/") or "\x00" in path:
+        return False
+    if path in ALLOWED_EXACT:
+        return True
+    if ALLOWED_UNIT_RE.match(path):
+        return True
+    return any(path.startswith(p) and len(path) > len(p)
+               for p in ALLOWED_PREFIXES)
+
+
+def verify_signature(manifest_bytes, sig_bytes):
+    """Ed25519 verify via openssl against the baked public key.
+    Raises UpdateError on any problem — never returns False quietly."""
+    if shutil.which("openssl") is None:
+        raise UpdateError(
+            "openssl is not installed, so the patch signature cannot be "
+            "verified — refusing to apply an unverified patch. Install "
+            "it (sudo apt-get install openssl) and re-run apply.")
+    with tempfile.TemporaryDirectory() as td:
+        pub = os.path.join(td, "pub.pem")
+        man = os.path.join(td, "manifest.json")
+        sig = os.path.join(td, "manifest.json.sig")
+        with open(pub, "w") as f:
+            f.write(PATCH_PUBKEY_PEM)
+        with open(man, "wb") as f:
+            f.write(manifest_bytes)
+        with open(sig, "wb") as f:
+            f.write(sig_bytes)
+        try:
+            r = subprocess.run(
+                ["openssl", "pkeyutl", "-verify", "-pubin",
+                 "-inkey", pub, "-rawin", "-in", man, "-sigfile", sig],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise UpdateError(f"signature verification could not run: {e}")
+    if r.returncode != 0:
+        raise UpdateError(
+            "patch bundle signature verification FAILED — the bundle is "
+            "not signed by the AegisOS key or was tampered with. "
+            "Nothing was applied.")
+
+
+def read_bundle(bundle_path):
+    """Extract + fully validate a patch bundle in memory.
+    Returns (manifest, {installed_path: bytes}). Raises UpdateError
+    on any problem; nothing on disk is touched here."""
+    try:
+        tar = tarfile.open(bundle_path, "r:gz")
+    except (OSError, tarfile.TarError) as e:
+        raise UpdateError(f"patch bundle is not a readable tar.gz: {e}")
+    members = {}
+    with tar:
+        for m in tar.getmembers():
+            name = m.name
+            if name.startswith("/") or ".." in name.split("/"):
+                raise UpdateError(f"patch bundle contains unsafe path: {name}")
+            if not m.isfile():
+                raise UpdateError(
+                    f"patch bundle contains a non-file member: {name}")
+            if name in members:
+                raise UpdateError(f"patch bundle contains duplicate: {name}")
+            f = tar.extractfile(m)
+            if f is None:
+                raise UpdateError(f"patch bundle member unreadable: {name}")
+            members[name] = f.read()
+    if "manifest.json" not in members or "manifest.json.sig" not in members:
+        raise UpdateError("patch bundle has no manifest.json / "
+                          "manifest.json.sig — refusing it")
+    verify_signature(members["manifest.json"], members["manifest.json.sig"])
+    try:
+        manifest = json.loads(members["manifest.json"].decode())
+    except (ValueError, UnicodeDecodeError) as e:
+        raise UpdateError(f"patch manifest is not valid JSON: {e}")
+    if not isinstance(manifest, dict) or manifest.get("format") != "aegis-patch/1":
+        raise UpdateError("patch manifest format is not aegis-patch/1")
+    files = manifest.get("files")
+    deleted = manifest.get("deleted", [])
+    post_apply = manifest.get("post_apply", [])
+    if not isinstance(files, list) or not isinstance(deleted, list) \
+            or not isinstance(post_apply, list):
+        raise UpdateError("patch manifest has malformed files/deleted/post_apply")
+    payload = {}
+    seen = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise UpdateError("patch manifest file entry is not an object")
+        path = entry.get("installed_path")
+        if not path_allowed(path):
+            raise UpdateError(f"patch touches a non-allowlisted path: {path}")
+        if path in seen:
+            raise UpdateError(f"patch lists {path} twice")
+        seen.add(path)
+        mode_s = entry.get("mode", "0644")
+        try:
+            mode = int(str(mode_s), 8)
+        except ValueError:
+            raise UpdateError(f"patch mode for {path} is not octal: {mode_s!r}")
+        if mode & 0o7000 or mode & ~0o777:
+            raise UpdateError(
+                f"patch mode for {path} has setuid/setgid/sticky bits "
+                f"({mode_s}) — refusing")
+        entry["_mode_int"] = mode
+        member = "files" + path
+        if member not in members:
+            raise UpdateError(f"patch bundle is missing payload for {path}")
+        data = members[member]
+        if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+            raise UpdateError(
+                f"patch file hash mismatch for {path} — the bundle is "
+                f"corrupt or tampered with. Nothing was applied.")
+        if entry.get("size") is not None and entry["size"] != len(data):
+            raise UpdateError(f"patch file size mismatch for {path}")
+        payload[path] = data
+    for path in deleted:
+        if not path_allowed(path):
+            raise UpdateError(f"patch deletes a non-allowlisted path: {path}")
+        if path in seen:
+            raise UpdateError(f"patch both writes and deletes {path}")
+        seen.add(path)
+    for cmd in post_apply:
+        if not isinstance(cmd, str) or not POST_APPLY_RE.match(cmd):
+            raise UpdateError(f"patch post_apply not allowlisted: {cmd!r}")
+    extra = set(members) - {"manifest.json", "manifest.json.sig"} \
+        - {"files" + p for p in payload}
+    if extra:
+        raise UpdateError(
+            f"patch bundle contains unlisted payload: {sorted(extra)}")
+    return manifest, payload
+
+
+def run_post_apply(commands):
+    for cmd in commands:
+        print(f"  post_apply: {cmd}")
+        r = subprocess.run(cmd.split(), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=120)
+        if r.returncode != 0:
+            raise UpdateError(
+                f"post_apply failed ({cmd}, exit {r.returncode}): "
+                f"{r.stdout.strip()[:300]}")
+
+
+def make_backup(manifest, installed):
+    """Back up every file the patch replaces/deletes.
+    Returns (backup_dir, backup_manifest)."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    dest = os.path.join(BACKUP_DIR, installed)
+    if os.path.exists(dest):
+        # Keep the older backup; never overwrite the only way back.
+        aside = f"{dest}.prev-{time.strftime('%Y%m%d%H%M%S')}"
+        os.rename(dest, aside)
+        print(f"  previous backup moved aside to {aside}")
+    os.makedirs(dest)
+    entries = []
+    paths = [e["installed_path"] for e in manifest["files"]] \
+        + list(manifest.get("deleted", []))
+    for path in paths:
+        existed = os.path.lexists(path)
+        entry = {"installed_path": path, "existed": existed}
+        if existed:
+            if os.path.islink(path) or not os.path.isfile(path):
+                raise UpdateError(
+                    f"refusing to patch {path}: it is not a regular file")
+            st = os.stat(path)
+            entry["mode"] = oct(st.st_mode & 0o777)
+            entry["uid"], entry["gid"] = st.st_uid, st.st_gid
+            entry["sha256"] = sha256_file(path)
+            target = dest + path
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(path, target)
+        entries.append(entry)
+    backup_manifest = {
+        "format": "aegis-backup/1",
+        "from_version": installed,
+        "to_version": manifest["to_version"],
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "files": entries,
+        "post_apply": manifest.get("post_apply", []),
+    }
+    with open(os.path.join(dest, "backup-manifest.json"), "w") as f:
+        json.dump(backup_manifest, f, indent=2, sort_keys=True)
+        f.write("\n")
+    return dest, backup_manifest
+
+
+def restore_backup(backup_dir, backup_manifest):
+    """Restore files + version from a backup. Best-effort per file,
+    collecting errors; raises UpdateError if any restore failed."""
+    errors = []
+    for entry in backup_manifest["files"]:
+        path = entry["installed_path"]
+        try:
+            if entry["existed"]:
+                data = open(backup_dir + path, "rb").read()
+                write_installed(path, data,
+                                int(entry.get("mode", "0644"), 8),
+                                entry.get("uid"), entry.get("gid"))
+            else:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+        except OSError as e:
+            errors.append(f"{path}: {e}")
+    try:
+        write_version(backup_manifest["from_version"])
+    except OSError as e:
+        errors.append(f"{VERSION_FILE}: {e}")
+    if errors:
+        raise UpdateError("rollback incomplete: " + "; ".join(errors))
+
+
+def write_installed(path, data, mode, uid=None, gid=None):
+    """Atomically replace path with data (temp file in same dir)."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".aegis-patch-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        if uid is not None:
+            try:
+                os.chown(tmp, uid, gid if gid is not None else uid)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def apply_patch(release, tag, installed, bundle_asset):
+    """Download, verify, back up, apply a signed patch bundle.
+    Returns 0 on success, None when the bundle does not apply to the
+    installed version (caller falls back to the full image).
+    Raises UpdateError (via die in caller) on verification failure."""
+    dest_dir = os.path.join(UPDATE_DIR, tag)
+    os.makedirs(dest_dir, exist_ok=True)
+    bundle_path = os.path.join(dest_dir, bundle_asset["name"])
+    print(f"=== AegisOS patch update {installed} -> {tag.lstrip('v')} ===")
+    print(f"  downloading {bundle_asset['name']} "
+          f"(~{max(1, bundle_asset.get('size', 0) // 1024)} KB) ...")
+    download(bundle_asset["browser_download_url"], bundle_path)
+    manifest, payload = read_bundle(bundle_path)
+    if manifest.get("from_version") != installed:
+        print(f"  patch bundle is for {manifest.get('from_version')} -> "
+              f"{manifest.get('to_version')}, but this system is "
+              f"{installed} — it does not apply here.")
+        return None
+    if manifest.get("to_version") != tag.lstrip("v"):
+        die(f"patch manifest to_version {manifest.get('to_version')} does "
+            f"not match release {tag} — refusing the bundle")
+    print(f"  signature verified; {len(manifest['files'])} file(s), "
+          f"{len(manifest.get('deleted', []))} deletion(s)")
+    backup_dir, backup_manifest = make_backup(manifest, installed)
+    print(f"  backup written to {backup_dir}")
+    owners = {e["installed_path"]: e for e in backup_manifest["files"]}
+    try:
+        for entry in manifest["files"]:
+            path = entry["installed_path"]
+            prev = owners.get(path, {})
+            write_installed(path, payload[path], entry["_mode_int"],
+                            prev.get("uid"), prev.get("gid"))
+            print(f"  updated {path}")
+        for path in manifest.get("deleted", []):
+            try:
+                os.unlink(path)
+                print(f"  deleted {path}")
+            except FileNotFoundError:
+                pass
+        run_post_apply(manifest.get("post_apply", []))
+        write_version(manifest["to_version"])
+    except Exception as e:
+        print(f"aegis-update: patch apply failed ({e}) — rolling back "
+              f"from {backup_dir} ...", file=sys.stderr)
+        try:
+            restore_backup(backup_dir, backup_manifest)
+            run_post_apply(manifest.get("post_apply", []))
+        except Exception as rb_e:
+            die(f"patch apply failed ({e}) AND rollback failed ({rb_e}). "
+                f"Backup is at {backup_dir}; restore manually.")
+        die(f"patch apply failed ({e}); rolled back to {installed}. "
+            f"No version change was kept.")
+    print(f"AegisOS updated in place: {installed} -> "
+          f"{manifest['to_version']}. Roll back with: "
+          f"sudo aegis-update rollback")
+    return 0
+
+
+def latest_backup():
+    """(dir, manifest) of the newest non-rolled-back backup, or None."""
+    if not os.path.isdir(BACKUP_DIR):
+        return None
+    candidates = []
+    for name in os.listdir(BACKUP_DIR):
+        path = os.path.join(BACKUP_DIR, name)
+        mpath = os.path.join(path, "backup-manifest.json")
+        if not os.path.isfile(mpath):
+            continue
+        if os.path.exists(os.path.join(path, "ROLLED-BACK")):
+            continue
+        try:
+            with open(mpath) as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            continue
+        candidates.append((os.path.getmtime(mpath), path, manifest))
+    if not candidates:
+        return None
+    candidates.sort()
+    _mtime, path, manifest = candidates[-1]
+    return path, manifest
+
+
+def cmd_rollback(args):
+    if args:
+        die(f"unknown argument: {args[0]}", code=2)
+    if os.geteuid() != 0:
+        die("rollback needs root — run: sudo aegis-update rollback", code=2)
+    found = latest_backup()
+    if found is None:
+        print("aegis-update: no patch backup found in "
+              f"{BACKUP_DIR} — nothing to roll back.")
+        return 1
+    backup_dir, manifest = found
+    print(f"Rolling back {manifest.get('to_version')} -> "
+          f"{manifest.get('from_version')} from {backup_dir} ...")
+    try:
+        restore_backup(backup_dir, manifest)
+        run_post_apply(manifest.get("post_apply", []))
+    except UpdateError as e:
+        die(str(e))
+    with open(os.path.join(backup_dir, "ROLLED-BACK"), "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    print(f"Rolled back to {manifest['from_version']}. "
+          f"(Debian apt updates are not rolled back.)")
+    return 0
+
+
+# --- Full-image fallback (streamed) -----------------------------------------
 
 def image_parts(release, tag):
     """(major, sorted part names, total bytes, assets-by-name) for a release's
@@ -177,62 +703,6 @@ def staged_is_valid(path, total, release, major):
     return False
 
 
-def download(url, dest):
-    # curl with a hard wall-clock limit (covers DNS too). Raises
-    # UpdateError instead of exiting, so the caller can clean up a
-    # half-streamed image before dying.
-    try:
-        r = subprocess.run(
-            ["curl", "-fsSL", "--max-time", "300",
-             "-H", "User-Agent: aegis-update",
-             "-o", dest, url],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=330)
-    except (OSError, subprocess.SubprocessError) as e:
-        raise UpdateError(f"download failed ({url}): {e}")
-    if r.returncode != 0:
-        raise UpdateError(f"download failed ({url}): curl exit {r.returncode}")
-
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 256), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def cmd_check():
-    installed = read_installed()
-    print(f"Installed version: {installed}")
-    release = get_latest_release()
-    if release is None:
-        print("aegis-update: cannot reach the GitHub API "
-              f"({API_BASE}) — check the network and try again.")
-        return 1
-    tag = release["tag_name"]
-    latest = tag.lstrip("v")
-    print(f"Latest release:    {tag}")
-    cmp = (version_tuple(latest) > version_tuple(installed)) - \
-          (version_tuple(latest) < version_tuple(installed))
-    if cmp < 0:
-        print(f"Installed {installed} is newer than the latest release "
-              f"({tag}) — nothing to do.")
-        return 0
-    if cmp == 0:
-        print("You are up to date.")
-        return 0
-    # Full-image size from the release's own part sizes — the old
-    # hardcoded "~400 MB" was the v5 image and wrong for v6 (~778 MB).
-    _major, _parts, total, _assets = image_parts(release, tag)
-    if _parts and total:
-        print(f"Update available: {tag} (full image only, "
-              f"~{total // (1024 * 1024)} MB download) "
-              f"— run: sudo aegis-update apply")
-    else:
-        print(f"Update available: {tag} (full image only) "
-              f"— run: sudo aegis-update apply")
-    return 0
 
 
 def print_stop(major, joined, already=False):
@@ -253,7 +723,7 @@ def print_stop(major, joined, already=False):
           .format(major) +
           "old one until the new one boots), or replace the disk file")
     print("          in a powered-off VM and boot it.")
-    print("  * Then boot, log in as analyst, and run: aegis-update check")
+    print("  * Then boot, log in, and run: aegis-update check")
 
 
 def apply_full_image(release, tag):
@@ -366,23 +836,101 @@ def apply_full_image(release, tag):
     return 0
 
 
-def cmd_apply(args):
-    if args:
-        die(f"unknown argument: {args[0]}", code=2)
-    if os.geteuid() != 0:
-        die("apply needs root — run: sudo aegis-update apply", code=2)
+
+
+def patch_asset(release, tag):
+    name = f"{tag}-patch.tar.gz"
+    for a in release.get("assets", []):
+        if a.get("name") == name:
+            return a
+    return None
+
+
+def cmd_check():
+    installed = read_installed()
+    print(f"Installed version: {installed}")
+    apt_check_lines(refresh=(os.geteuid() == 0))
     release = get_latest_release()
     if release is None:
         print("aegis-update: cannot reach the GitHub API "
               f"({API_BASE}) — check the network and try again.")
         return 1
     tag = release["tag_name"]
-    installed = read_installed()
-    if version_tuple(tag.lstrip("v")) <= version_tuple(installed):
-        print(f"Installed {installed} is already at or newer than {tag} "
-              f"— nothing to do.")
+    latest = tag.lstrip("v")
+    print(f"Latest release:    {tag}")
+    cmp = (version_tuple(latest) > version_tuple(installed)) - \
+          (version_tuple(latest) < version_tuple(installed))
+    if cmp < 0:
+        print(f"Installed {installed} is newer than the latest release "
+              f"({tag}) — nothing to do.")
         return 0
-    return apply_full_image(release, tag)
+    if cmp == 0:
+        print("AegisOS is up to date.")
+        return 0
+    bundle = patch_asset(release, tag)
+    if bundle is not None:
+        print(f"Update available: {tag} (signed patch bundle, "
+              f"~{max(1, bundle.get('size', 0) // 1024)} KB download, "
+              f"applied in place) — run: sudo aegis-update apply")
+        return 0
+    _major, _parts, total, _assets = image_parts(release, tag)
+    if _parts and total:
+        print(f"Update available: {tag} (full image, "
+              f"~{total // (1024 * 1024)} MB download) "
+              f"— run: sudo aegis-update apply")
+    else:
+        print(f"Update available: {tag} (full image) "
+              f"— run: sudo aegis-update apply")
+    return 0
+
+
+def cmd_apply(args):
+    if args:
+        die(f"unknown argument: {args[0]}", code=2)
+    if os.geteuid() != 0:
+        die("apply needs root — run: sudo aegis-update apply", code=2)
+    installed = read_installed()
+    # 1. Debian packages. Warn-and-continue on failure (documented in
+    # the module docstring); the summary at the end repeats it.
+    apt_ok = apt_apply()
+    # 2. AegisOS release.
+    release = get_latest_release()
+    if release is None:
+        print("aegis-update: cannot reach the GitHub API "
+              f"({API_BASE}) — check the network and try again.")
+        return 1
+    tag = release["tag_name"]
+    if version_tuple(tag.lstrip("v")) <= version_tuple(installed):
+        print(f"AegisOS {installed} is already at or newer than {tag} "
+              f"— no AegisOS update to apply.")
+        if not apt_ok:
+            print("aegis-update: WARNING Debian apt updates FAILED this "
+                  "run (see above) — re-run apply when the mirror is "
+                  "reachable.", file=sys.stderr)
+            return 1
+        return 0
+    bundle = patch_asset(release, tag)
+    if bundle is not None:
+        try:
+            rc = apply_patch(release, tag, installed, bundle)
+        except UpdateError as e:
+            die(str(e))
+        if rc == 0:
+            if not apt_ok:
+                print("aegis-update: WARNING the AegisOS patch applied, "
+                      "but Debian apt updates FAILED this run (see "
+                      "above) — re-run apply when the mirror is "
+                      "reachable.", file=sys.stderr)
+            return 0
+        # rc is None: bundle is for a different from_version — fall
+        # through to the full image below.
+        print("Falling back to the full image for this version jump.")
+    rc = apply_full_image(release, tag)
+    if rc == 0 and not apt_ok:
+        print("aegis-update: WARNING the full image is staged, but "
+              "Debian apt updates FAILED this run (see above).",
+              file=sys.stderr)
+    return rc
 
 
 def main():
@@ -391,10 +939,13 @@ def main():
         sys.exit(cmd_check())
     if args[0] == "apply":
         sys.exit(cmd_apply(args[1:]))
+    if args[0] == "rollback":
+        sys.exit(cmd_rollback(args[1:]))
     if args[0] in ("--help", "-h", "help"):
         print(__doc__.strip())
         return 0
-    die(f"unknown command: {args[0]} (try: aegis-update check | apply)", code=2)
+    die(f"unknown command: {args[0]} "
+        f"(try: aegis-update check | apply | rollback)", code=2)
 
 
 if __name__ == "__main__":

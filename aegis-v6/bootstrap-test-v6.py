@@ -43,11 +43,12 @@ PORT = 18081
 HOST_URL = f"http://10.0.2.2:{PORT}"
 
 # Recomputed 2026-11-24 after the streaming rewrite (aegis-update);
-# aegis-install added 2026-12-12. Keep in sync with bootstrap-update.sh.
+# aegis-install added 2026-12-12; aegis-update recomputed 2026-12-12
+# for in-place updates. Keep in sync with bootstrap-update.sh.
 EXPECTED = {
     "aegis-v6/src/bin/aegis-gui": "943532f09479b61dbeed0b4272beecf6312d0757cb421141c795b16496f247a6",
     "aegis-v6/bin/aegis-tools": "7c3930e8fcfd8bac9cbdf3e5c64ebccbc1b21f6fd79eb182ce16df3d6470a22c",
-    "aegis-v6/src/bin/aegis-update": "28c906e70365465ef2d5578125036e34147eca23a7d9b8b8e03b7c97797435c5",
+    "aegis-v6/src/bin/aegis-update": "3c7e11f51506aeb56cbb572f2196b5c3771b69ebc62c1e4900dbe1c74ad1cc27",
     "aegis-v6/src/bin/aegis-install": "a72cfa978dae2af32f6129b69fd4d6ed14d66b763c7ff21ae4d8825478b34a61",
 }
 

@@ -18,7 +18,7 @@ HTTP server on the host (guest reaches it at 10.0.2.2:18080):
   2b. `AEGIS_API_BASE=http://10.0.2.2:18080 aegis-update check` — the
      same code path against the fake release (v6.0.2, full image only).
   3. Bootstrap (AEGIS_RAW_BASE -> local server): installs the new
-     streaming updater from source, installed hash is 28c906e7....
+     in-place updater from source (hash computed from the file).
   4. Non-root apply must refuse (exit 2, "needs root").
   5. Streaming full-image apply: `sudo env
      AEGIS_API_BASE=http://10.0.2.2:18080 aegis-update apply` against
@@ -38,8 +38,11 @@ HTTP server on the host (guest reaches it at 10.0.2.2:18080):
      apply must die with a checksum mismatch, exit 1, and leave no
      partial .xz and no part files behind.
 
-Patch-bundle tests are gone with the patch-bundle code (removed
-2026-11-24: no bundle was ever published, no builder exists).
+Patch-bundle behaviour (signed in-place updates, apt step, rollback)
+is covered by update-inplace-test-v6.py; this driver keeps the
+full-image streaming/resume/tamper regression. Note apply now runs
+the apt step first: with no egress it warns and continues, which is
+the documented behaviour.
 
 Usage: update-test-v6.py <image> <logfile>
 """
@@ -63,7 +66,8 @@ SERVE = Path("/tmp/aegis-update-test-serve")
 PORT = 18080
 HOST_URL = f"http://10.0.2.2:{PORT}"
 
-NEW_UPDATER_HASH = "28c906e70365465ef2d5578125036e34147eca23a7d9b8b8e03b7c97797435c5"
+NEW_UPDATER_HASH = hashlib.sha256(
+    (SRC / "src/bin/aegis-update").read_bytes()).hexdigest()
 
 # --- Build test fixtures on the host --------------------------------------
 if SERVE.exists():
@@ -72,7 +76,8 @@ SERVE.mkdir(parents=True)
 
 # Bootstrap files, served at the raw.githubusercontent.com layout.
 for rel in ("aegis-v6/bootstrap-update.sh", "aegis-v6/src/bin/aegis-gui",
-            "aegis-v6/bin/aegis-tools", "aegis-v6/src/bin/aegis-update"):
+            "aegis-v6/bin/aegis-tools", "aegis-v6/src/bin/aegis-update",
+            "aegis-v6/src/bin/aegis-install"):
     src = SRC / rel.removeprefix("aegis-v6/")
     dst = SERVE / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -318,7 +323,7 @@ if ok:
     send(f"echo MARK_UPD_CHECKNEW; AEGIS_API_BASE={HOST_URL} aegis-update check; echo CHECKNEW_RC=$?\n")
     ok &= drain("checknew")
     check(rb"Latest release:\s+v6\.0\.2", "new updater check reports v6.0.2")
-    check(f"Update available: v6\\.0\\.2 \\(full image only, ~{FAKE_MB} MB download\\)".encode(),
+    check(f"Update available: v6\\.0\\.2 \\(full image, ~{FAKE_MB} MB download\\)".encode(),
           f"new updater check reports real size ~{FAKE_MB} MB")
 if ok:
     # 4. Non-root apply must refuse.

@@ -28,7 +28,7 @@ Red vs Blue lab (off by default), Saral 0.3.0 built in.
   `aegis-lab --enable`. Never binds 0.0.0.0; refuses public IPs.
 - Console server on http://127.0.0.1:8000 (`/api/health` → AegisOS 6.0).
 - Saral 0.3.0 (`saral version`).
-- `aegis-update` + `bootstrap-update.sh` (full-image updates, streamed).
+- `aegis-update` + `bootstrap-update.sh` (in-place updates: apt + signed patches, full image as fallback).
 - BIOS GRUB, hostname `aegis`, login `analyst` / `secure` (change it),
   lab user `labuser` / `lab123` (lab only).
 - The v5.0.3 cursor lesson: software cursors
@@ -49,20 +49,55 @@ It is then picked up automatically by:
 Until the file exists, the OS uses the text "AegisOS" everywhere.
 See also /usr/share/aegis/LOGO-SLOT-README.md inside the image.
 
-## Updating (v6.0.0)
+## Updating (in-place since 2026-12-12)
 
-- `aegis-update check` — installed version (from /etc/aegis-version)
-  vs latest GitHub release. Works as any user; fails gracefully offline.
-- `aegis-update apply` (as root) — fetches the release's full image,
-  streamed one part at a time (download, verify, append, delete — no
-  combine step), verifies the staged image, prints STOP with flashing
-  instructions — it never touches the booted disk. If the staged image
-  already exists and verifies, the download is skipped; a corrupt
-  staged image is deleted and re-downloaded. Patch bundles were
-  removed 2026-11-24 (none was ever published, no builder exists).
-- `bootstrap-update.sh` — for v6.0.0 systems: fetches changed files
-  from GitHub main with SHA256 verification (installs are verified,
-  see v5.0.3).
+One command updates everything, in place, like Windows Update:
+
+  sudo aegis-update apply
+
+- `aegis-update check` — Debian updates available (security counted
+  separately) plus installed version (from /etc/aegis-version) vs the
+  latest GitHub release. Works as any user (as root it refreshes apt
+  lists first); fails gracefully offline.
+- `aegis-update apply` (root) does two steps:
+  1. **Debian packages** — `apt-get update`, then a non-interactive
+     `apt-get upgrade` (existing conffiles kept; reboot-needed is
+     reported). If apt fails (mirror unreachable), apply warns loudly
+     and continues with the AegisOS step rather than blocking it.
+  2. **AegisOS patch bundle** — when the release carries
+     `<tag>-patch.tar.gz` for the installed version, it is applied in
+     place: the Ed25519 signature over the manifest is verified
+     against the public key baked into `aegis-update`, every file
+     hash is verified, only allowlisted paths may be touched,
+     replaced/deleted files are backed up to
+     `/var/lib/aegis/backup/<old-version>/`, allowlisted services are
+     restarted, and the version file is written last. Any failure
+     rolls back automatically. A bad signature/hash rejects the
+     bundle whole — nothing is applied.
+- `aegis-update rollback` (root) — restore the most recent patch
+  backup (files + version). Debian apt updates are not rolled back.
+- **Full-image fallback** — major jumps (or a bundle that does not
+  apply to the installed version) still use the streamed full image:
+  parts are downloaded, verified, appended and deleted one at a
+  time, staged under `/var/lib/aegis/update/<tag>/`, and STOP is
+  printed with flashing instructions. It never touches the booted
+  disk; an already-staged verified image is resumed, not
+  re-downloaded.
+- `bootstrap-update.sh` — escape hatch for script-only fixes on main
+  between releases: fetches changed files from GitHub main with
+  SHA256 verification (installs are verified afterwards too). This
+  is also how the in-place updater itself reaches a v6.0.0 system,
+  whose shipped updater predates patch bundles.
+
+Patch releases are cut with `tools/make-patch.py` (diffs two
+`aegis-v6/src` trees, signs the manifest, emits
+`<tag>-patch.tar.gz`); attach the bundle to the GitHub release and
+users' `apply` picks it up. The signing private key lives outside
+the repo with the maintainer and is never committed — losing it
+means no signed patches until the key is rotated (new public key
+baked into `aegis-update`, delivered via bootstrap/full image), and
+leaking it would let anyone sign malicious patches, so it is backed
+up offline.
 
 ## Installing AegisOS (`aegis-install`)
 
