@@ -64,6 +64,47 @@ See also /usr/share/aegis/LOGO-SLOT-README.md inside the image.
   from GitHub main with SHA256 verification (installs are verified,
   see v5.0.3).
 
+## Installing AegisOS (`aegis-install`)
+
+AegisOS no longer has to be dd'ed by hand. From a booted AegisOS
+session, attach a separate target disk (a new virtual disk in
+VirtualBox/QEMU, or a real disk you are willing to erase) and run:
+
+  sudo aegis-install
+
+The guided terminal installer asks for the target disk, username,
+password, hostname, timezone, and whether to LUKS2-encrypt the root
+filesystem, then requires typing `ERASE /dev/<disk>` before anything
+is wiped. It is whole-disk only — no dual-boot, no partition
+resizing — and it refuses the disk the running system booted from,
+any disk with mounted partitions or active swap, and disks too
+small for the rootfs.
+
+Layout: GPT with a 1 MiB BIOS boot partition, a 512 MiB EFI System
+Partition, a 1 GiB unencrypted `/boot` when encryption is on, and
+the rest as ext4 root (inside LUKS2 when encrypted; the passphrase
+is asked at every boot). GRUB is installed for both UEFI (removable
+fallback `EFI/BOOT/BOOTX64.EFI`, plus an NVRAM entry when the
+firmware allows) and BIOS. The installed system has your own sudo
+account, fresh machine-id and SSH host keys, the lab still OFF by
+default, root locked, and the default `analyst` account removed —
+`analyst`/`secure` does not work after install. Secure Boot (signed
+shim) is not supported yet.
+
+Non-interactive form (passwords via environment or file, never
+argv): `aegis-install --disk /dev/sdb --user <name> --hostname
+<host> --timezone Asia/Kolkata --no-encrypt --yes` with
+`AEGIS_INSTALL_PASSWORD` set (plus `AEGIS_INSTALL_LUKS_PASSPHRASE`
+and `--encrypt` for an encrypted install).
+
+Note: the shipped v6.0.0 image predates `aegis-install`, but running
+the bootstrap (see "Updating" above) installs it — hash-verified,
+alongside the updater — onto an existing v6.0.0 system. The shipped
+image also lacks the installer's tools (rsync, GRUB, cryptsetup,
+...). The installer apt-installs missing tools before wiping
+anything and aborts cleanly if it cannot (e.g. no network); future
+image builds bake both the installer and the tools in.
+
 ## GUI — where it can and cannot start (v6)
 
 Hyprland needs the VM's own display (a real VT/seat). It can NEVER

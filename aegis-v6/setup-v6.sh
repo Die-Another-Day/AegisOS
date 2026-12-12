@@ -23,6 +23,8 @@ apt-get install -y --no-install-recommends auditd nftables \
   foot grim slurp mako-notifier playerctl waybar xwayland \
   libgl1-mesa-dri plymouth plymouth-themes qml6-module-qtmultimedia \
   adwaita-icon-theme libxkbregistry0/trixie-backports \
+  fdisk dosfstools rsync zstd grub-common grub2-common grub-pc-bin \
+  grub-efi-amd64-bin efibootmgr cryptsetup cryptsetup-initramfs \
   || echo "APT_INSTALL_PARTIAL (desktop/lab packages may be missing; see log)"
 # NOTE: libxkbregistry0 must come from backports — the image ships
 # backports libxkbcommon0 1.13.1, and the trixie libxkbregistry0 demands
@@ -43,7 +45,7 @@ chmod 644 /etc/systemd/system/aegis.service /etc/systemd/system/aegis-labapp.ser
 mkdir -p /etc/systemd/system-preset
 printf 'disable aegis-labapp.service\ndisable aegis-ssh-lab.service\n' > /etc/systemd/system-preset/00-aegis-lab.preset
 systemctl disable aegis-labapp.service aegis-ssh-lab.service 2>/dev/null || true
-for h in aegis-gui aegis-autostart aegis-wallpaper aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools aegis-status aegis-logs aegis-net aegis-drivers; do
+for h in aegis-gui aegis-autostart aegis-wallpaper aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools aegis-install aegis-status aegis-logs aegis-net aegis-drivers; do
   if [ -f "$SRC/bin/$h" ]; then cp "$SRC/bin/$h" "/usr/local/bin/$h"; chmod 755 "/usr/local/bin/$h";
   elif [ -f "$P/bin/$h" ]; then cp "$P/bin/$h" "/usr/local/bin/$h"; chmod 755 "/usr/local/bin/$h"; fi
 done

@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""aegis-install — guided whole-disk installer for AegisOS.
+
+Run as root from a booted AegisOS session. It installs the running
+system onto a SEPARATE target disk:
+
+  sudo aegis-install
+
+The guided prompts ask for the target disk, username, password,
+hostname, timezone, and whether the root filesystem should be
+LUKS2-encrypted. Before anything is erased the installer prints a
+summary and requires the exact confirmation `ERASE /dev/<disk>`.
+
+Layout (GPT, whole disk only — no dual-boot, no resizing):
+  1 MiB BIOS boot partition (GRUB i386-pc core image on GPT)
+  512 MiB EFI System Partition (FAT32)
+  [1 GiB ext4 /boot, only when encryption is on]
+  rest: ext4 root, optionally inside LUKS2
+
+The installed system gets the user's own account (sudo), the chosen
+hostname/timezone, fresh machine-id and SSH host keys, GRUB for both
+UEFI (removable fallback + NVRAM entry when possible) and BIOS, and
+the Red vs Blue lab still OFF by default. The default `analyst`
+account is removed, so analyst/secure does not work after install;
+root stays locked (sudo model).
+
+Safety gates (hard refusals, nothing touched): non-root, the disk
+the running system booted from, any disk with mounted partitions or
+active swap, a disk too small for the rootfs, a partition instead of
+a whole disk, and a missing/wrong erase confirmation.
+
+Non-interactive use (testing/automation):
+  aegis-install --disk /dev/sdb --user eeshan --hostname aegis \
+      --timezone Asia/Kolkata --no-encrypt --yes
+Passwords are never taken from argv (world-readable in ps): use
+AEGIS_INSTALL_PASSWORD / AEGIS_INSTALL_LUKS_PASSPHRASE or
+--password-file / --luks-passphrase-file.
+
+If installer tools (rsync, GRUB, cryptsetup, ...) are missing — true
+for the shipped v6.0.0 image — the installer tries to apt-install
+them first and aborts BEFORE wiping anything if that fails (e.g. no
+network). Future image builds bake the packages in.
+"""
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+TARGET = "/mnt/aegis-install"
+LUKS_NAME = "aegis-root"
+ESP_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+BIOSBOOT_GUID = "21686148-6449-6E6F-744E-656564454649"
+LINUXFS_GUID = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+LUKS_GUID = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
+RESERVED_USERS = {"root", "analyst", "labuser", "labweb", "nobody",
+                  "daemon", "bin", "sys", "sync", "sshd"}
+
+
+class InstallError(Exception):
+    pass
+
+
+def die(msg, code=1):
+    print(f"aegis-install: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(args, input_bytes=None, check=True, timeout=None, env=None):
+    p = subprocess.run(args, input=input_bytes,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=timeout, env=env)
+    out = p.stdout.decode(errors="replace")
+    if check and p.returncode != 0:
+        raise InstallError(
+            f"command failed ({p.returncode}): {' '.join(args)}\n{out[-3000:]}")
+    return p.returncode, out
+
+
+def run_show(args, timeout=None, env=None):
+    """Run a long command with output visible (apt, rsync)."""
+    print(f"  $ {' '.join(args)}", flush=True)
+    p = subprocess.run(args, timeout=timeout, env=env)
+    if p.returncode != 0:
+        raise InstallError(f"command failed ({p.returncode}): {' '.join(args)}")
+    return p.returncode
+
+
+# --- disk discovery / safety ------------------------------------------------
+
+def lsblk_tree():
+    rc, out = run(["lsblk", "-J", "-b", "-o",
+                   "NAME,PATH,TYPE,SIZE,PKNAME,MOUNTPOINTS,RO,MODEL,SERIAL"])
+    return json.loads(out).get("blockdevices", [])
+
+
+def flatten(nodes, parent=None, acc=None):
+    if acc is None:
+        acc = {}
+    for n in nodes:
+        n["_parent"] = parent
+        acc[n["path"]] = n
+        flatten(n.get("children") or [], n, acc)
+    return acc
+
+
+def parent_disk(node):
+    while node is not None and node.get("type") != "disk":
+        node = node.get("_parent")
+    return node
+
+
+def root_disk_path(devices):
+    """Disk the running system booted from, via /proc/mounts root entry."""
+    src = None
+    with open("/proc/mounts") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "/":
+                src = parts[0]
+                break
+    if not src:
+        return None
+    src = os.path.realpath(src)
+    node = devices.get(src)
+    if node is None:
+        # /dev/root or a mapper name lsblk reports differently: match by
+        # major:minor.
+        try:
+            st = os.stat(src)
+            majmin = f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+        except OSError:
+            return None
+        rc, out = run(["lsblk", "-J", "-o", "NAME,PATH,TYPE,MAJ:MIN,PKNAME"],
+                      check=False)
+        if rc == 0:
+            for path, n in flatten(json.loads(out).get("blockdevices", [])).items():
+                if n.get("maj:min") == majmin:
+                    node = devices.get(path)
+                    break
+    disk = parent_disk(node) if node else None
+    return disk["path"] if disk else None
+
+
+def subtree(node):
+    yield node
+    for c in node.get("children") or []:
+        yield from subtree(c)
+
+
+def dir_size(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def required_bytes(encrypt):
+    used = shutil.disk_usage("/").used
+    # Staged update images are not copied; don't demand room for them.
+    upd = "/var/lib/aegis/update"
+    if os.path.isdir(upd):
+        used = max(0, used - dir_size(upd))
+    root_need = int(used * 1.15) + 1024 ** 3          # growth margin
+    overhead = 512 * 1024 ** 2 + 2 * 1024 ** 2          # ESP + biosboot
+    if encrypt:
+        overhead += 1024 ** 3                            # /boot
+    return root_need + overhead
+
+
+def validate_disk(disk, encrypt):
+    """All hard safety gates. Returns (node, size). Raises InstallError."""
+    disk = os.path.realpath(disk)
+    if not os.path.exists(disk):
+        raise InstallError(f"target disk {disk} does not exist")
+    devices = flatten(lsblk_tree())
+    node = devices.get(disk)
+    if node is None:
+        raise InstallError(f"{disk} is not a block device known to lsblk")
+    if node.get("type") != "disk":
+        raise InstallError(
+            f"{disk} is a {node.get('type')}, not a whole disk — "
+            "aegis-install only installs to a whole disk")
+    if node.get("ro"):
+        raise InstallError(f"target disk {disk} is read-only")
+    boot = root_disk_path(devices)
+    if boot and os.path.realpath(boot) == disk:
+        raise InstallError(
+            f"refusing to install onto {disk}: that is the disk the "
+            "running system booted from")
+    for n in subtree(node):
+        mounts = [m for m in (n.get("mountpoints") or []) if m]
+        if mounts:
+            raise InstallError(
+                f"refusing {disk}: {n['path']} is mounted at "
+                f"{', '.join(mounts)} — unmount it first")
+    try:
+        with open("/proc/swaps") as f:
+            swaps = [ln.split()[0] for ln in f.readlines()[1:] if ln.split()]
+    except OSError:
+        swaps = []
+    for sw in swaps:
+        snode = devices.get(os.path.realpath(sw))
+        sdisk = parent_disk(snode) if snode else None
+        if sdisk and sdisk["path"] == disk:
+            raise InstallError(
+                f"refusing {disk}: swap is active on {sw} — swapoff first")
+    size = int(node.get("size") or 0)
+    need = required_bytes(encrypt)
+    if size < need:
+        raise InstallError(
+            f"target disk {disk} is too small: {size / 1024**3:.1f} GiB "
+            f"available, about {need / 1024**3:.1f} GiB needed for the "
+            "rootfs plus ESP/boot partitions and margin")
+    return node, size
+
+
+def list_candidate_disks(encrypt):
+    devices = flatten(lsblk_tree())
+    boot = root_disk_path(devices)
+    out = []
+    for node in lsblk_tree():
+        if node.get("type") != "disk":
+            continue
+        note = ""
+        if boot and node["path"] == boot:
+            note = "  <- running system (refused)"
+        elif any((n.get("mountpoints") or [None])[0] for n in subtree(node)):
+            note = "  <- has mounted partitions (refused)"
+        model = (node.get("model") or "").strip()
+        out.append(f"  {node['path']}  {int(node['size']) / 1024**3:.1f} GiB"
+                   f"  {model}{note}")
+    return out
+
+
+# --- prompts / input ---------------------------------------------------------
+
+def valid_username(u):
+    return bool(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", u or "")) \
+        and u not in RESERVED_USERS
+
+
+def valid_hostname(h):
+    return bool(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?",
+                             h or ""))
+
+
+def valid_timezone(tz):
+    if not tz or tz.startswith("/") or ".." in tz.split("/"):
+        return False
+    return os.path.isfile(os.path.join("/usr/share/zoneinfo", tz))
+
+
+def read_secret_file(path, what):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        die(f"cannot read {what} file {path}: {e}")
+    return data.rstrip(b"\r\n").decode()
+
+
+def prompt_secret(label):
+    while True:
+        a = getpass.getpass(f"{label}: ")
+        b = getpass.getpass(f"{label} (again): ")
+        if not a:
+            print("  empty is not allowed, try again")
+        elif a != b:
+            print("  they do not match, try again")
+        else:
+            return a
+
+
+def gather(args):
+    interactive = sys.stdin.isatty()
+    cfg = {}
+
+    cfg["disk"] = args.disk
+    if not cfg["disk"]:
+        if not interactive:
+            die("--disk is required in non-interactive mode", 2)
+        print("Disks on this machine:")
+        for line in list_candidate_disks(args.encrypt):
+            print(line)
+        cfg["disk"] = input("Target disk (whole disk will be ERASED): ").strip()
+
+    cfg["user"] = args.user
+    if not cfg["user"]:
+        if not interactive:
+            die("--user is required in non-interactive mode", 2)
+        cfg["user"] = input("Username for the installed system: ").strip()
+    if not valid_username(cfg["user"]):
+        die(f"invalid or reserved username: {cfg['user']!r} "
+            "(lowercase letters/digits/-/_; not analyst/labuser/root)", 2)
+
+    password = None
+    if args.password_file:
+        password = read_secret_file(args.password_file, "password")
+    elif os.environ.get("AEGIS_INSTALL_PASSWORD"):
+        password = os.environ["AEGIS_INSTALL_PASSWORD"]
+    if not password:
+        if not interactive:
+            die("password required: set AEGIS_INSTALL_PASSWORD or "
+                "--password-file (never argv)", 2)
+        password = prompt_secret(f"Password for {cfg['user']}")
+    if not password or "\n" in password:
+        die("password must be non-empty and contain no newline", 2)
+    cfg["password"] = password
+
+    cfg["hostname"] = args.hostname
+    if not cfg["hostname"]:
+        if not interactive:
+            die("--hostname is required in non-interactive mode", 2)
+        cfg["hostname"] = input("Hostname [aegis]: ").strip() or "aegis"
+    if not valid_hostname(cfg["hostname"]):
+        die(f"invalid hostname: {cfg['hostname']!r}", 2)
+
+    cfg["timezone"] = args.timezone
+    if not cfg["timezone"]:
+        if not interactive:
+            die("--timezone is required in non-interactive mode", 2)
+        cfg["timezone"] = input("Timezone [Asia/Kolkata]: ").strip() \
+            or "Asia/Kolkata"
+    if not valid_timezone(cfg["timezone"]):
+        die(f"unknown timezone: {cfg['timezone']!r} "
+            "(use a zoneinfo name like Asia/Kolkata)", 2)
+
+    cfg["encrypt"] = args.encrypt
+    if cfg["encrypt"] is None:
+        if not interactive:
+            die("--encrypt or --no-encrypt is required in "
+                "non-interactive mode", 2)
+        ans = input("Encrypt the root filesystem with LUKS2? [y/N]: ") \
+            .strip().lower()
+        cfg["encrypt"] = ans in ("y", "yes")
+
+    cfg["luks_passphrase"] = None
+    if cfg["encrypt"]:
+        pp = None
+        if args.luks_passphrase_file:
+            pp = read_secret_file(args.luks_passphrase_file, "LUKS passphrase")
+        elif os.environ.get("AEGIS_INSTALL_LUKS_PASSPHRASE"):
+            pp = os.environ["AEGIS_INSTALL_LUKS_PASSPHRASE"]
+        if not pp:
+            if not interactive:
+                die("LUKS passphrase required: set "
+                    "AEGIS_INSTALL_LUKS_PASSPHRASE or "
+                    "--luks-passphrase-file (never argv)", 2)
+            pp = prompt_secret("LUKS passphrase (asked at every boot)")
+        if not pp or "\n" in pp:
+            die("LUKS passphrase must be non-empty, no newline", 2)
+        cfg["luks_passphrase"] = pp
+    return cfg
+
+
+# --- tooling preflight --------------------------------------------------------
+
+def missing_tools(encrypt):
+    need_cmds = ["sfdisk", "mkfs.ext4", "mkfs.vfat", "rsync", "blkid", "zstd",
+                 "wipefs", "blockdev", "grub-install", "update-grub",
+                 "update-initramfs", "efibootmgr", "useradd", "userdel",
+                 "chpasswd", "ssh-keygen"]
+    if encrypt:
+        need_cmds.append("cryptsetup")
+    missing = [c for c in need_cmds if not shutil.which(c)]
+    if not os.path.isdir("/usr/lib/grub/i386-pc"):
+        missing.append("grub-pc-bin modules")
+    if not os.path.isdir("/usr/lib/grub/x86_64-efi"):
+        missing.append("grub-efi-amd64-bin modules")
+    if encrypt and not os.path.exists(
+            "/usr/share/initramfs-tools/hooks/cryptroot"):
+        missing.append("cryptsetup-initramfs hook")
+    return missing
+
+
+def ensure_tools(encrypt):
+    missing = missing_tools(encrypt)
+    if not missing:
+        print("installer tools: all present")
+        return
+    pkgs = ["fdisk", "dosfstools", "rsync", "zstd", "grub-common", "grub2-common",
+            "grub-pc-bin", "grub-efi-amd64-bin", "efibootmgr"]
+    if encrypt:
+        pkgs += ["cryptsetup", "cryptsetup-initramfs"]
+    print(f"installer tools missing ({', '.join(missing)}) — "
+          "installing packages first (nothing has been wiped): "
+          + " ".join(pkgs))
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    try:
+        # Recover an interrupted dpkg first (e.g. apt killed mid-run);
+        # otherwise apt refuses with "dpkg was interrupted".
+        run_show(["dpkg", "--configure", "-a"], timeout=900, env=env)
+        run_show(["apt-get", "update"], timeout=600, env=env)
+        run_show(["apt-get", "install", "-y", "--no-install-recommends"]
+                 + pkgs, timeout=900, env=env)
+    except (InstallError, subprocess.TimeoutExpired) as e:
+        raise InstallError(
+            "could not install the missing installer tools (network "
+            f"available?): {e}\nAborting BEFORE wiping anything. "
+            "Connect to a network and re-run, or use a newer AegisOS "
+            "image that bakes the tools in.")
+    still = missing_tools(encrypt)
+    if still:
+        raise InstallError(
+            f"installer tools still missing after apt install: "
+            f"{', '.join(still)} — aborting BEFORE wiping anything")
+    print("installer tools: installed")
+
+
+# --- install steps -------------------------------------------------------------
+
+def part_path(disk, n):
+    return f"{disk}p{n}" if disk[-1].isdigit() else f"{disk}{n}"
+
+
+def partition(disk, encrypt):
+    run(["wipefs", "-a", disk])
+    lines = ["label: gpt",
+             f'size=1MiB, type={BIOSBOOT_GUID}, name="BIOS boot"',
+             f'size=512MiB, type={ESP_GUID}, name="EFI System"']
+    if encrypt:
+        lines.append(f'size=1GiB, type={LINUXFS_GUID}, name="AegisOS boot"')
+        lines.append(f'type={LUKS_GUID}, name="AegisOS root (LUKS)"')
+    else:
+        lines.append(f'type={LINUXFS_GUID}, name="AegisOS root"')
+    run(["sfdisk", "--wipe", "always", disk],
+        input_bytes=("\n".join(lines) + "\n").encode())
+    run(["blockdev", "--rereadpt", disk], check=False)
+    if shutil.which("udevadm"):
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+    nparts = 4 if encrypt else 3
+    parts = [part_path(disk, i) for i in range(1, nparts + 1)]
+    for _ in range(50):
+        if all(os.path.exists(p) for p in parts):
+            break
+        time.sleep(0.2)
+    else:
+        raise InstallError(f"partition devices did not appear: {parts}")
+    return parts  # [biosboot, esp, (boot), root]
+
+
+def blkid_uuid(dev):
+    rc, out = run(["blkid", "-s", "UUID", "-o", "value", dev])
+    uuid = out.strip()
+    if not uuid:
+        raise InstallError(f"could not read UUID of {dev}")
+    return uuid
+
+
+def mount(dev, where, fstype=None, options=None):
+    os.makedirs(where, exist_ok=True)
+    args = ["mount"]
+    if fstype:
+        args += ["-t", fstype]
+    if options:
+        args += ["-o", options]
+    args += [dev, where]
+    run(args)
+
+
+def umount(where):
+    run(["umount", where], check=False)
+
+
+def write_file(path, content, mode=0o644):
+    with open(path, "w") as f:
+        f.write(content)
+    os.chmod(path, mode)
+
+
+def chroot_run(args, input_bytes=None, check=True, timeout=None):
+    return run(["chroot", TARGET] + args, input_bytes=input_bytes,
+               check=check, timeout=timeout)
+
+
+def configure_target(cfg, uuids):
+    t = TARGET
+    # fstab / crypttab
+    fstab = [f"UUID={uuids['rootfs']} / ext4 defaults,errors=remount-ro 0 1"]
+    if cfg["encrypt"]:
+        fstab.append(f"UUID={uuids['boot']} /boot ext4 defaults 0 2")
+    fstab.append(f"UUID={uuids['esp']} /boot/efi vfat umask=0077 0 1")
+    write_file(f"{t}/etc/fstab", "\n".join(fstab) + "\n")
+    if cfg["encrypt"]:
+        write_file(f"{t}/etc/crypttab",
+                   f"{LUKS_NAME} UUID={uuids['luks']} none luks\n")
+    elif os.path.exists(f"{t}/etc/crypttab"):
+        os.unlink(f"{t}/etc/crypttab")
+
+    # hostname / hosts / timezone
+    old_host = ""
+    try:
+        old_host = open(f"{t}/etc/hostname").read().strip()
+    except OSError:
+        pass
+    write_file(f"{t}/etc/hostname", cfg["hostname"] + "\n")
+    try:
+        hosts = open(f"{t}/etc/hosts").read()
+    except OSError:
+        hosts = "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+    if old_host and old_host != cfg["hostname"]:
+        hosts = re.sub(rf"\b{re.escape(old_host)}\b", cfg["hostname"], hosts)
+    if cfg["hostname"] not in hosts:
+        hosts = hosts.replace("127.0.0.1 localhost",
+                              f"127.0.0.1 localhost {cfg['hostname']}", 1)
+    write_file(f"{t}/etc/hosts", hosts)
+    localtime = f"{t}/etc/localtime"
+    if os.path.lexists(localtime):
+        os.unlink(localtime)
+    os.symlink(f"/usr/share/zoneinfo/{cfg['timezone']}", localtime)
+    write_file(f"{t}/etc/timezone", cfg["timezone"] + "\n")
+
+    # fresh identity: machine-id, SSH host keys, random seed
+    for p in (f"{t}/etc/machine-id", f"{t}/var/lib/dbus/machine-id",
+              f"{t}/var/lib/systemd/random-seed"):
+        if os.path.lexists(p):
+            os.unlink(p)
+    chroot_run(["systemd-machine-id-setup"])
+    for name in os.listdir(f"{t}/etc/ssh"):
+        if name.startswith("ssh_host_"):
+            os.unlink(f"{t}/etc/ssh/{name}")
+    chroot_run(["ssh-keygen", "-A"])
+
+    # user account + desktop config carried over from analyst
+    chroot_run(["useradd", "-m", "-s", "/bin/bash",
+                "-G", "sudo,adm,cdrom,dip,plugdev,netdev", cfg["user"]])
+    chroot_run(["chpasswd"],
+               input_bytes=f"{cfg['user']}:{cfg['password']}\n".encode())
+    analyst_cfg = f"{t}/home/analyst/.config"
+    user_home = f"{t}/home/{cfg['user']}"
+    if os.path.isdir(analyst_cfg):
+        dst = f"{user_home}/.config"
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(analyst_cfg, dst, symlinks=True)
+    for d in ("Documents", "Downloads", "Projects", "Logs"):
+        os.makedirs(f"{user_home}/{d}", exist_ok=True)
+    chroot_run(["chown", "-R", f"{cfg['user']}:{cfg['user']}",
+                f"/home/{cfg['user']}"])
+
+    # remove the default account so analyst/secure is dead; lock root
+    chroot_run(["userdel", "-r", "analyst"], check=False)
+    if os.path.isdir(f"{t}/home/analyst"):
+        shutil.rmtree(f"{t}/home/analyst")
+    chroot_run(["passwd", "-l", "root"], check=False)
+
+    # lab must be OFF by default in the installed system
+    os.makedirs(f"{t}/etc/aegis-lab", exist_ok=True)
+    write_file(f"{t}/etc/aegis-lab/state", "disabled\n")
+    if os.path.exists(f"{t}/etc/aegis-lab/env"):
+        os.unlink(f"{t}/etc/aegis-lab/env")
+    for unit in ("aegis-labapp.service", "aegis-ssh-lab.service"):
+        link = f"{t}/etc/systemd/system/multi-user.target.wants/{unit}"
+        if os.path.lexists(link):
+            os.unlink(link)
+
+    # GRUB defaults (serial console kept: VM/serial access still works)
+    write_file(f"{t}/etc/default/grub",
+               'GRUB_DEFAULT=0\n'
+               'GRUB_TIMEOUT=5\n'
+               'GRUB_DISTRIBUTOR="AegisOS"\n'
+               'GRUB_CMDLINE_LINUX_DEFAULT="splash"\n'
+               'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"\n')
+    # no stale resume device
+    resume = f"{t}/etc/initramfs-tools/conf.d/resume"
+    write_file(resume, "RESUME=none\n")
+
+
+def install(cfg):
+    disk = os.path.realpath(cfg["disk"])
+    encrypt = cfg["encrypt"]
+    ensure_tools(encrypt)
+    # Re-validate after apt (mounts could have changed); still pre-wipe.
+    validate_disk(disk, encrypt)
+
+    print(f"partitioning {disk} (GPT, whole disk) ...", flush=True)
+    parts = partition(disk, encrypt)
+    esp = parts[1]
+    boot_part = parts[2] if encrypt else None
+    root_part = parts[3] if encrypt else parts[2]
+
+    run(["mkfs.vfat", "-F", "32", "-n", "AEGIS_EFI", esp])
+    uuids = {"esp": blkid_uuid(esp)}
+    luks_open = False
+    mounted = []
+    try:
+        if encrypt:
+            run(["mkfs.ext4", "-F", "-L", "AEGIS_BOOT", boot_part])
+            uuids["boot"] = blkid_uuid(boot_part)
+            print("formatting LUKS2 root (this takes a moment) ...",
+                  flush=True)
+            run(["cryptsetup", "luksFormat", "--type", "luks2",
+                 "--batch-mode", "--key-file", "-", root_part],
+                input_bytes=cfg["luks_passphrase"].encode(), timeout=600)
+            uuids["luks"] = blkid_uuid(root_part)
+            run(["cryptsetup", "open", "--key-file", "-",
+                 root_part, LUKS_NAME],
+                input_bytes=cfg["luks_passphrase"].encode(), timeout=300)
+            luks_open = True
+            root_dev = f"/dev/mapper/{LUKS_NAME}"
+        else:
+            root_dev = root_part
+        run(["mkfs.ext4", "-F", "-L", "AEGIS_ROOT", root_dev])
+        uuids["rootfs"] = blkid_uuid(root_dev)
+
+        if os.path.ismount(TARGET):
+            raise InstallError(f"{TARGET} is already mounted; refusing")
+        mount(root_dev, TARGET)
+        mounted.append(TARGET)
+        if encrypt:
+            mount(boot_part, f"{TARGET}/boot")
+            mounted.append(f"{TARGET}/boot")
+        mount(esp, f"{TARGET}/boot/efi")
+        mounted.append(f"{TARGET}/boot/efi")
+
+        print("copying rootfs (rsync, preserving hardlinks/xattrs/ACLs) ...",
+              flush=True)
+        excludes = ["/proc/*", "/sys/*", "/dev/*", "/run/*", "/tmp/*",
+                    "/mnt/*", "/media/*", "/var/lib/aegis/update/*",
+                    "/swapfile", "/swap.img", "/lost+found"]
+        args = ["rsync", "-aAXHS", "--numeric-ids"]
+        for e in excludes:
+            args.append(f"--exclude={e}")
+        args += ["/", TARGET + "/"]
+        run_show(args, timeout=3600)
+        for d in ("proc", "sys", "dev", "run", "tmp", "mnt", "media",
+                  "var/lib/aegis/update"):
+            os.makedirs(f"{TARGET}/{d}", exist_ok=True)
+        os.chmod(f"{TARGET}/tmp", 0o1777)
+
+        # chroot plumbing FIRST: configure_target runs chroot commands
+        # (ssh-keygen needs /dev/null, useradd/chpasswd need /dev too).
+        mount("proc", f"{TARGET}/proc", fstype="proc")
+        mounted.append(f"{TARGET}/proc")
+        mount("sysfs", f"{TARGET}/sys", fstype="sysfs")
+        mounted.append(f"{TARGET}/sys")
+        mount("/dev", f"{TARGET}/dev", options="bind")
+        mounted.append(f"{TARGET}/dev")
+        if os.path.isdir("/sys/firmware/efi/efivars"):
+            mount("/sys/firmware/efi/efivars",
+                  f"{TARGET}/sys/firmware/efi/efivars", options="bind")
+            mounted.append(f"{TARGET}/sys/firmware/efi/efivars")
+
+        print("configuring installed system ...", flush=True)
+        configure_target(cfg, uuids)
+
+        print("regenerating initramfs ...", flush=True)
+        rc, out = chroot_run(["update-initramfs", "-u", "-k", "all"],
+                             check=False, timeout=1200)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError("update-initramfs failed in target")
+
+        print("installing GRUB (UEFI + BIOS) ...", flush=True)
+        rc, out = chroot_run(
+            ["grub-install", "--target=x86_64-efi",
+             "--efi-directory=/boot/efi", "--bootloader-id=AegisOS",
+             "--removable", "--recheck"], check=False, timeout=300)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError("grub-install (UEFI removable) failed")
+        if os.path.isdir("/sys/firmware/efi"):
+            rc, out = chroot_run(
+                ["grub-install", "--target=x86_64-efi",
+                 "--efi-directory=/boot/efi", "--bootloader-id=AegisOS",
+                 "--recheck"], check=False, timeout=300)
+            print(out[-2000:])
+            if rc != 0:
+                print("warning: could not create the UEFI NVRAM boot "
+                      "entry; the removable fallback "
+                      "(EFI/BOOT/BOOTX64.EFI) is installed and boots "
+                      "without it")
+        rc, out = chroot_run(
+            ["grub-install", "--target=i386-pc", "--recheck", disk],
+            check=False, timeout=300)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError("grub-install (BIOS) failed")
+        rc, out = chroot_run(["update-grub"], check=False, timeout=600)
+        print(out[-2000:])
+        if rc != 0:
+            raise InstallError("update-grub failed in target")
+
+        run(["sync"])
+    finally:
+        for where in reversed(mounted):
+            umount(where)
+        if luks_open:
+            run(["cryptsetup", "close", LUKS_NAME], check=False)
+
+    print()
+    print(f"AegisOS installed on {disk}.")
+    print(f"  user:     {cfg['user']} (sudo; root locked, analyst removed)")
+    print(f"  hostname: {cfg['hostname']}   timezone: {cfg['timezone']}")
+    print(f"  root:     {'LUKS2-encrypted' if encrypt else 'unencrypted'}"
+          " ext4; ESP + BIOS GRUB both installed")
+    print("  lab:      OFF by default (aegis-lab --enable to start it)")
+    print("Shut down (sudo poweroff), make this disk the boot disk, "
+          "and boot it.")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="aegis-install",
+        description="Guided whole-disk installer for AegisOS. "
+                    "Passwords come from the environment or a file, "
+                    "never argv.")
+    ap.add_argument("--disk", help="target whole disk, e.g. /dev/sdb")
+    ap.add_argument("--user", help="username for the installed system")
+    ap.add_argument("--hostname")
+    ap.add_argument("--timezone", help="zoneinfo name, e.g. Asia/Kolkata")
+    enc = ap.add_mutually_exclusive_group()
+    enc.add_argument("--encrypt", dest="encrypt", action="store_true",
+                     default=None, help="LUKS2-encrypt the root filesystem")
+    enc.add_argument("--no-encrypt", dest="encrypt", action="store_false",
+                     help="plain ext4 root")
+    ap.add_argument("--yes", action="store_true",
+                    help="skip the typed ERASE confirmation "
+                         "(automation only)")
+    ap.add_argument("--password-file",
+                    help="file containing the user password")
+    ap.add_argument("--luks-passphrase-file",
+                    help="file containing the LUKS passphrase")
+    args = ap.parse_args()
+
+    if os.geteuid() != 0:
+        die("needs root — run: sudo aegis-install", 2)
+
+    cfg = gather(args)
+    try:
+        node, size = validate_disk(cfg["disk"], cfg["encrypt"])
+    except InstallError as e:
+        die(str(e), 2)
+    cfg["disk"] = os.path.realpath(cfg["disk"])
+
+    print()
+    print("Install summary — the ENTIRE target disk will be erased:")
+    print(f"  target:   {cfg['disk']} ({size / 1024**3:.1f} GiB"
+          f"{', ' + node['model'].strip() if node.get('model') else ''})")
+    print(f"  layout:   GPT, 512 MiB ESP"
+          + (", 1 GiB /boot, LUKS2 root" if cfg["encrypt"]
+             else ", ext4 root"))
+    print(f"  user:     {cfg['user']} (sudo)")
+    print(f"  hostname: {cfg['hostname']}   timezone: {cfg['timezone']}")
+    print(f"  encrypt:  {'yes (LUKS2)' if cfg['encrypt'] else 'no'}")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            die("confirmation required but stdin is not a terminal; "
+                "pass --yes for automation", 2)
+        typed = input(f"Type ERASE {cfg['disk']} to continue: ").strip()
+        if typed != f"ERASE {cfg['disk']}":
+            die("confirmation did not match — nothing was touched", 2)
+    try:
+        install(cfg)
+    except InstallError as e:
+        die(str(e))
+    except subprocess.TimeoutExpired as e:
+        die(f"timed out: {e}")
+
+
+if __name__ == "__main__":
+    main()

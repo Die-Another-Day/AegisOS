@@ -8,10 +8,12 @@ a local HTTP server on the host (guest: 10.0.2.2:18081), three times:
   1. TAMPERED run: the served aegis-gui has one byte flipped. The
      bootstrap must abort with HASH MISMATCH, exit non-zero, and
      install NOTHING (installed files keep their genuine hashes,
-     /etc/aegis-version still reads 6.0.0).
+     /etc/aegis-version still reads 6.0.0, and aegis-install — which
+     the shipped image does not contain — is still absent).
   2. GOOD run: the server file is swapped back to the genuine one.
-     The bootstrap must succeed, install all three files with the
-     exact expected hashes, write /etc/aegis-version as 6.0.0, and
+     The bootstrap must succeed, install all four files with the
+     exact expected hashes (aegis-install executable), write
+     /etc/aegis-version as 6.0.0, and
      `aegis-update check` must run (reporting 6.0.0 + the graceful
      no-network message — this VM's QEMU user-net has no external
      egress, proven in net-probe-v502).
@@ -41,18 +43,20 @@ PORT = 18081
 HOST_URL = f"http://10.0.2.2:{PORT}"
 
 # Recomputed 2026-11-24 after the streaming rewrite (aegis-update);
-# keep in sync with bootstrap-update.sh.
+# aegis-install added 2026-12-12. Keep in sync with bootstrap-update.sh.
 EXPECTED = {
     "aegis-v6/src/bin/aegis-gui": "943532f09479b61dbeed0b4272beecf6312d0757cb421141c795b16496f247a6",
     "aegis-v6/bin/aegis-tools": "7c3930e8fcfd8bac9cbdf3e5c64ebccbc1b21f6fd79eb182ce16df3d6470a22c",
     "aegis-v6/src/bin/aegis-update": "28c906e70365465ef2d5578125036e34147eca23a7d9b8b8e03b7c97797435c5",
+    "aegis-v6/src/bin/aegis-install": "a72cfa978dae2af32f6129b69fd4d6ed14d66b763c7ff21ae4d8825478b34a61",
 }
 
 # The v6.0.0 image ships the OLD updater (222cf879...); only the
 # bootstrap installs the new one. So the tampered run (which installs
 # nothing) must leave the OLD updater hash in place, while aegis-gui
 # and aegis-tools are unchanged files whose shipped hash already
-# equals EXPECTED.
+# equals EXPECTED. aegis-install is not in the shipped image at all,
+# so it has no SHIPPED entry: the tampered run must leave it absent.
 SHIPPED = {
     "aegis-v6/src/bin/aegis-gui": "943532f09479b61dbeed0b4272beecf6312d0757cb421141c795b16496f247a6",
     "aegis-v6/bin/aegis-tools": "7c3930e8fcfd8bac9cbdf3e5c64ebccbc1b21f6fd79eb182ce16df3d6470a22c",
@@ -151,28 +155,31 @@ if ok:
     send("secure\n"); ok &= wait_for(rb"analyst@aegis", 60, "shell prompt")
 if ok:
     # Precondition: v6.0.0 ships the updater and the version file.
-    send("echo MARK_BS_PRE; cat /etc/aegis-version; which aegis-update aegis-gui aegis-tools; echo PRE_DONE\n")
+    send("echo MARK_BS_PRE; cat /etc/aegis-version; which aegis-update aegis-gui aegis-tools; test -e /usr/local/bin/aegis-install && echo INSTALL_PRESENT_PRE || echo INSTALL_ABSENT_PRE; echo PRE_DONE\n")
     ok &= drain("pre")
     check(rb"6\.0\.0", "v6.0.0 has /etc/aegis-version 6.0.0")
     check(rb"/usr/local/bin/aegis-update", "v6.0.0 has aegis-update")
+    check(rb"INSTALL_ABSENT_PRE", "v6.0.0 does not ship aegis-install")
 if ok:
     # Run 1: tampered aegis-gui served — must abort, install nothing.
-    send(f"echo MARK_BS_TAMPER; curl -fsSL {HOST_URL}/aegis-v6/bootstrap-update.sh -o /tmp/bootstrap-update.sh && {SUDO} env AEGIS_RAW_BASE={HOST_URL} bash /tmp/bootstrap-update.sh; echo BS_TAMPER_RC=$?; cat /etc/aegis-version; sha256sum /usr/local/bin/aegis-gui /usr/local/bin/aegis-tools /usr/local/bin/aegis-update\n")
+    send(f"echo MARK_BS_TAMPER; curl -fsSL {HOST_URL}/aegis-v6/bootstrap-update.sh -o /tmp/bootstrap-update.sh && {SUDO} env AEGIS_RAW_BASE={HOST_URL} bash /tmp/bootstrap-update.sh; echo BS_TAMPER_RC=$?; cat /etc/aegis-version; sha256sum /usr/local/bin/aegis-gui /usr/local/bin/aegis-tools /usr/local/bin/aegis-update; test -e /usr/local/bin/aegis-install && echo INSTALL_PRESENT_AFTER_TAMPER || echo INSTALL_ABSENT_AFTER_TAMPER\n")
     ok &= drain("tamper", timeout=240)
     check(rb"HASH MISMATCH", "tampered run aborts on hash mismatch")
     check(rb"BS_TAMPER_RC=1", "tampered run exit non-zero")
     for rel, h in SHIPPED.items():
         check(re.escape(h).encode(), f"tampered run left genuine hash for {rel}")
+    check(rb"INSTALL_ABSENT_AFTER_TAMPER", "tampered run did not install aegis-install")
 if ok:
     # Swap the genuine file back in on the host, then run 2 (good).
     shutil.copyfile(SRC / "src/bin/aegis-gui", SERVE / "aegis-v6/src/bin/aegis-gui")
     print("[bootstrap-test] host: restored genuine aegis-gui on the server", flush=True)
-    send(f"echo MARK_BS_GOOD; curl -fsSL {HOST_URL}/aegis-v6/bootstrap-update.sh -o /tmp/bootstrap-update.sh && {SUDO} env AEGIS_RAW_BASE={HOST_URL} bash /tmp/bootstrap-update.sh; echo BS_GOOD_RC=$?; cat /etc/aegis-version; sha256sum /usr/local/bin/aegis-gui /usr/local/bin/aegis-tools /usr/local/bin/aegis-update; aegis-update check; echo CHECK_RC=$?\n")
+    send(f"echo MARK_BS_GOOD; curl -fsSL {HOST_URL}/aegis-v6/bootstrap-update.sh -o /tmp/bootstrap-update.sh && {SUDO} env AEGIS_RAW_BASE={HOST_URL} bash /tmp/bootstrap-update.sh; echo BS_GOOD_RC=$?; cat /etc/aegis-version; sha256sum /usr/local/bin/aegis-gui /usr/local/bin/aegis-tools /usr/local/bin/aegis-update /usr/local/bin/aegis-install; test -x /usr/local/bin/aegis-install && echo AEGIS_INSTALL_EXECUTABLE; aegis-update check; echo CHECK_RC=$?\n")
     ok &= drain("good", timeout=240)
     check(rb"BS_GOOD_RC=0", "good run exit 0")
     check(rb"6\.0\.0", "version file reads 6.0.0")
     for rel, h in EXPECTED.items():
         check(re.escape(h).encode(), f"installed hash matches for {rel}")
+    check(rb"AEGIS_INSTALL_EXECUTABLE", "aegis-install installed executable")
     check(rb"Installed version: 6\.0\.0", "aegis-update check reports 6.0.0")
 if ok:
     # Run 3: install failure must NOT print "done".

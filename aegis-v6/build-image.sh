@@ -178,6 +178,8 @@ apt-get install -y --no-install-recommends \
   firefox-esr \
   network-manager wpasupplicant wireless-tools iw \
   pciutils usbutils lshw firmware-linux upower acpi htop auditd nftables \
+  fdisk dosfstools rsync zstd grub-common grub2-common grub-pc-bin \
+  grub-efi-amd64-bin efibootmgr cryptsetup cryptsetup-initramfs \
   plymouth plymouth-themes qml6-module-qtmultimedia \
   qml6-module-qtquick qml6-module-qtquick-layouts qml6-module-qtquick-controls qml6-module-qtquick-templates \
   thunar
@@ -274,11 +276,18 @@ fi
 
 # --- Install ALL aegis-* CLI helpers (always, from src/bin, so none is stale)
 sudo mkdir -p "$ROOTFS/usr/local/bin"
-for h in aegis-gui aegis-autostart aegis-wallpaper aegis-status aegis-logs aegis-net aegis-drivers aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools; do
+for h in aegis-gui aegis-autostart aegis-wallpaper aegis-status aegis-logs aegis-net aegis-drivers aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools aegis-install; do
   if [ -f "$SRC/src/bin/$h" ]; then sudo cp "$SRC/src/bin/$h" "$ROOTFS/usr/local/bin/$h"; sudo chmod 755 "$ROOTFS/usr/local/bin/$h";
   elif [ -f "$SRC/bin/$h" ]; then sudo cp "$SRC/bin/$h" "$ROOTFS/usr/local/bin/$h"; sudo chmod 755 "$ROOTFS/usr/local/bin/$h";
   else die "missing helper: bin/$h (checked src/bin and bin)"; fi
 done
+# Installer gates: aegis-install must ship with its tools baked in, so a
+# fresh image never needs network before it can install to a disk.
+[ -x "$ROOTFS/usr/local/bin/aegis-install" ] || die "aegis-install missing from rootfs"
+[ -x "$ROOTFS/usr/sbin/cryptsetup" ] || [ -x "$ROOTFS/sbin/cryptsetup" ] || die "cryptsetup missing from rootfs (aegis-install LUKS path)"
+[ -d "$ROOTFS/usr/lib/grub/i386-pc" ] || die "grub i386-pc modules missing from rootfs (aegis-install BIOS path)"
+[ -d "$ROOTFS/usr/lib/grub/x86_64-efi" ] || die "grub x86_64-efi modules missing from rootfs (aegis-install UEFI path)"
+log "aegis-install + installer tools verified in rootfs"
 # --- v6 lab files (always, so they are never stale) -----------------------
 sudo mkdir -p "$ROOTFS/srv/labapp/plugins" "$ROOTFS/srv/labapp/public" "$ROOTFS/srv/labapp/flags" "$ROOTFS/var/log/aegis-lab" "$ROOTFS/var/lib/aegis-lab" "$ROOTFS/etc/aegis-lab"
 sudo cp "$SRC/src/labapp.py" "$ROOTFS/srv/labapp/labapp.py"
