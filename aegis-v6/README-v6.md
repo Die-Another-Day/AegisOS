@@ -3,6 +3,10 @@
 Real bootable Debian 13 "trixie" OS — Nebula-style Hyprland desktop,
 Red vs Blue lab (off by default), Saral 0.3.0 built in.
 
+**Docs:** [install](docs/install.md) · [dual-boot](docs/dual-boot.md)
+· [updating](docs/updating.md) · [FAQ](docs/faq.md) ·
+[troubleshooting](docs/troubleshooting.md)
+
 ## What's new in v6 (vs v5.0.3)
 
 - **Debian 13 trixie** (kernel 6.12 LTS) instead of Debian 12 bookworm.
@@ -26,7 +30,8 @@ Red vs Blue lab (off by default), Saral 0.3.0 built in.
 - Red vs Blue lab: labapp, SSH lab, IR (`aegis-ir`), FIM, flags,
   nftables containment. Lab is **OFF by default**; enable with
   `aegis-lab --enable`. Never binds 0.0.0.0; refuses public IPs.
-- Console server on http://127.0.0.1:8000 (`/api/health` → AegisOS 6.0).
+- Console server on http://127.0.0.1:8000 (`/api/health` reports the
+  installed version from /etc/aegis-version).
 - Saral 0.3.0 (`saral version`).
 - `aegis-update` + `bootstrap-update.sh` (in-place updates: apt + signed patches, full image as fallback).
 - BIOS GRUB, hostname `aegis`, login `analyst` / `secure` (change it),
@@ -219,9 +224,10 @@ agree): `SECUREOS_BIND_IP` and `SECUREOS_ALLOW_PUBLIC`. The build fails
   bash build-image.sh [output-dir]     # needs passwordless sudo (root debootstrap)
   # Produces aegis-v6.img (raw, MBR + GRUB BIOS) + aegis-v6.img.sha256
 
-## Honest caveats (v6.0.0)
+## Honest caveats
 
-- Console API reports version 6.0; /etc/aegis-version is 6.0.0.
+- Console API reports the installed version from /etc/aegis-version
+  (6.0.1+; the shipped 6.0.0 image hardcoded 6.0).
 - Chrome launch is tested in QEMU; a live page load needs real internet
   (proven on the user's machine, not in the build sandbox).
 - Burp Suite / ZAP installers are third-party downloads; the install

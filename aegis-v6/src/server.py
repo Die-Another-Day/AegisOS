@@ -89,6 +89,15 @@ def tool_version(cmd):
         return f"unavailable ({type(e).__name__})"
 
 
+def aegis_version():
+    """Installed AegisOS version from /etc/aegis-version (written by the
+    installer/updater); 'unknown' on a system that predates it."""
+    try:
+        return Path("/etc/aegis-version").read_text().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 def kernel_version():
     try:
         return Path("/proc/version").read_text().strip()
@@ -205,7 +214,7 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/health":
             self._send_json({
-                "ok": True, "name": "AegisOS", "version": "6.0",
+                "ok": True, "name": "AegisOS", "version": aegis_version(),
                 "mode": "real-os",
                 "kernel": kernel_version(),
                 "uptime_seconds": uptime_seconds(),

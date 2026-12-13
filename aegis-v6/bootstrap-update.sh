@@ -99,7 +99,15 @@ if [ "$install_failed" != "0" ]; then
   exit 1
 fi
 
-printf '6.0.0\n' > /etc/aegis-version
-chmod 644 /etc/aegis-version
-echo "bootstrap-update: done — system is now 6.0.0 with the latest v6 scripts."
+# Version file: write 6.0.0 only when missing or older — never
+# downgrade a system that already patched past 6.0.0 (e.g. 6.0.1).
+cur="$(cat /etc/aegis-version 2>/dev/null || echo none)"
+newest="$(printf '%s\n%s\n' "$cur" "6.0.0" | sort -V | tail -1)"
+if [ "$cur" = "none" ] || [ "$newest" = "6.0.0" ]; then
+  printf '6.0.0\n' > /etc/aegis-version
+  chmod 644 /etc/aegis-version
+  echo "bootstrap-update: done — system is now 6.0.0 with the latest v6 scripts."
+else
+  echo "bootstrap-update: done — latest v6 scripts installed; version left at $cur (newer than 6.0.0)."
+fi
 echo "Run: aegis-update check"
