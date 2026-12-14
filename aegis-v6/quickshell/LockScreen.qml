@@ -6,6 +6,9 @@
 // button. The "AegisOS" wordmark is TEXT — no logo image (the user will
 // supply the logo later).
 //
+// Logo: /usr/share/aegis/logo.png shows above the wordmark when present;
+// text-only fallback otherwise. Accent + wallpaper follow customise.conf.
+//
 // Authentication is real PAM via LockContext (Quickshell.Services.Pam).
 // There is no bypass: the surface only dismisses when LockContext emits
 // `unlocked`, which only happens on PamResult.Success. See README.md.
@@ -108,6 +111,16 @@ Rectangle {
         asynchronous: true
         opacity: status === Image.Ready ? 0.92 : 0
     }
+    // User-chosen wallpaper (customise.conf) on top; if it is missing or
+    // unreadable this stays transparent and the default above shows.
+    Image {
+        anchors.fill: parent
+        source: theme.wallpaper !== "" ? "file://" + theme.wallpaper : ""
+        fillMode: Image.PreserveAspectCrop
+        asynchronous: true
+        opacity: status === Image.Ready ? 0.92 : 0
+        Behavior on opacity { NumberAnimation { duration: theme.durMajor } }
+    }
 
     // Dim the wallpaper a touch so the disc and text stay readable.
     Rectangle {
@@ -120,14 +133,58 @@ Rectangle {
     // Centred column: wordmark, scalloped clock disc, music card,
     // password field + Unlock button.
     // ------------------------------------------------------------------
+    // Entrance animation state (transform-based: anchors own x/y here).
+    property real contentOpacity: 0
+    property real contentShift: 24
+    Behavior on contentShift {
+        NumberAnimation { duration: theme.durMajor; easing.type: theme.easeStandard }
+    }
+    Component.onCompleted: Qt.callLater(function () {
+        root.contentOpacity = 1;
+        root.contentShift = 0;
+    })
+    Connections {
+        target: root.context
+        function onUnlocked() {
+            root.contentOpacity = 0;
+            root.contentShift = -16;
+        }
+        function onShowFailureChanged() {
+            if (root.context.showFailure)
+                shakeAnim.restart();
+        }
+    }
+
     ColumnLayout {
+        id: mainColumn
         anchors.centerIn: parent
         spacing: 22
+        opacity: root.contentOpacity
+        transform: Translate { y: root.contentShift }
+        Behavior on opacity {
+            NumberAnimation { duration: theme.durMajor; easing.type: theme.easeStandard }
+        }
+
+        Item {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: 60
+            Layout.preferredHeight: lockLogo.status === Image.Ready ? 60 : 0
+            visible: lockLogo.status === Image.Ready
+            Image {
+                id: lockLogo
+                anchors.fill: parent
+                source: "file://" + theme.logoPath
+                fillMode: Image.PreserveAspectFit
+                asynchronous: true
+                sourceSize.width: 152
+                sourceSize.height: 152
+            }
+        }
 
         Text {
             Layout.alignment: Qt.AlignHCenter
             text: "AegisOS"
-            color: theme.gold
+            color: theme.accent
             font.family: theme.fontFamily
             font.pixelSize: 34
             font.bold: true
@@ -147,7 +204,7 @@ Rectangle {
                     width: 26
                     height: 26
                     radius: 13
-                    color: theme.gold
+                    color: theme.accent
                     opacity: 0.85
                     x: 175 + 162 * Math.cos(index / 28 * 2 * Math.PI) - 13
                     y: 175 + 162 * Math.sin(index / 28 * 2 * Math.PI) - 13
@@ -161,7 +218,7 @@ Rectangle {
                 radius: 161
                 color: "#101736"
                 opacity: 0.92
-                border.color: theme.gold
+                border.color: theme.accent
                 border.width: 2
 
                 ColumnLayout {
@@ -210,7 +267,7 @@ Rectangle {
 
                 Text {
                     text: "Now playing"
-                    color: theme.gold
+                    color: theme.accent
                     font.family: theme.fontFamily
                     font.pixelSize: 11
                     font.bold: true
@@ -229,8 +286,19 @@ Rectangle {
 
         // Password field + Unlock button.
         RowLayout {
+            id: authRow
             Layout.alignment: Qt.AlignHCenter
             spacing: 10
+            property real shakeX: 0
+            transform: Translate { x: authRow.shakeX }
+            SequentialAnimation {
+                id: shakeAnim
+                NumberAnimation { target: authRow; property: "shakeX"; to: -10; duration: 50 }
+                NumberAnimation { target: authRow; property: "shakeX"; to: 10; duration: 60 }
+                NumberAnimation { target: authRow; property: "shakeX"; to: -7; duration: 60 }
+                NumberAnimation { target: authRow; property: "shakeX"; to: 7; duration: 60 }
+                NumberAnimation { target: authRow; property: "shakeX"; to: 0; duration: 50 }
+            }
 
             TextField {
                 id: passwordBox
@@ -251,7 +319,7 @@ Rectangle {
                     radius: 10
                     color: theme.panel
                     opacity: 0.95
-                    border.color: root.context.showFailure ? theme.danger : theme.border
+                    border.color: root.context.showFailure ? theme.danger : (passwordBox.activeFocus ? theme.accent : theme.border)
                     border.width: 1
                 }
 
@@ -282,8 +350,12 @@ Rectangle {
 
                 background: Rectangle {
                     radius: 10
-                    color: theme.gold
+                    color: theme.accent
                     opacity: unlockButton.enabled ? 1 : 0.5
+                    scale: unlockButton.pressed ? 0.96 : (unlockButton.hovered ? 1.03 : 1.0)
+                    Behavior on opacity { NumberAnimation { duration: theme.durFast } }
+                    Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
+                    Behavior on color { ColorAnimation { duration: theme.durStandard } }
                 }
                 contentItem: Text {
                     text: unlockButton.text

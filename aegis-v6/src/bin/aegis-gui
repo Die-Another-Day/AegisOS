@@ -91,11 +91,22 @@ if [ ! -f "$HOME/.config/aegis/theme.json" ] && [ -f "$HOME/.config/aegis/wallpa
 fi
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
-# Cursor: Hyprland-native software-cursor fallback (v5.0.3 lesson, carried
-# forward — the DRM hardware-cursor plane failed on QEMU virtio-vga and
-# VirtualBox VMSVGA, leaving the pointer invisible). Also set in
-# hyprland.conf; the env var is belt-and-braces for the renderer path.
-export WLR_NO_HARDWARE_CURSORS=1
+# Cursor (Phase 0A): VM-vs-bare-metal detection instead of forced
+# software cursors. The v5.0.3 lesson stands for VMs (the DRM
+# hardware-cursor plane failed on QEMU virtio-vga and VirtualBox
+# VMSVGA, leaving the pointer invisible); bare metal gets hardware
+# cursors. aegis-customise-apply reads ~/.config/aegis/customise.conf
+# (cursor_theme/cursor_size/hardware_cursors), regenerates
+# ~/.config/hypr/cursor.conf for hyprland.conf, and prints the env
+# exports eval'd here. Fallback if the helper is missing: the old
+# always-software behaviour.
+if command -v aegis-customise-apply >/dev/null 2>&1; then
+  eval "$(aegis-customise-apply --print-env)"
+else
+  export WLR_NO_HARDWARE_CURSORS=1
+  export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
+  export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+fi
 export MOZ_ENABLE_WAYLAND=1
 
 case "$MODE" in

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="AegisOS logo">
+  <title>AegisOS — Nebula shield</title>
+  <!--
+    AegisOS logo (Phase 0A). Hand-authored vector; transparent background.
+    Motif: bold gold shield (protection) + four-point nebula star crossed
+    by a tilted orbit ring with an ember planet dot.
+    Designed to read at 512px and at 24px: minimum stroke is the 17-unit
+    orbit ring, the shield outline is 30 units, and there is no detail
+    smaller than the 20-unit planet dot. Palette: Nebula theme
+    navy #0b1026 / panel #141b3d / gold #ffd682 / orange #ff9a5c / ember #ff5e62.
+    PNG renders (logo-512/128/48.png) are generated from the same geometry
+    by generate-assets.py in this directory.
+  -->
+  <defs>
+    <linearGradient id="shieldFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2452"/>
+      <stop offset="1" stop-color="#0b1026"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe9b0"/>
+      <stop offset="0.45" stop-color="#ffd682"/>
+      <stop offset="1" stop-color="#ff9a5c"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff9a5c"/>
+      <stop offset="1" stop-color="#ff5e62"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Shield body -->
+  <path d="M256 40 L400 94 V250 C400 358 338 430 256 472 C174 430 112 358 112 250 V94 Z"
+        fill="url(#shieldFill)" stroke="url(#gold)" stroke-width="30" stroke-linejoin="round"/>
+
+  <!-- Inner pinstripe (same shield, scaled 0.865 about the centre) -->
+  <path d="M256 69 L381 117 V251 C381 344 327 406 256 443 C185 406 131 344 131 251 V117 Z"
+        fill="none" stroke="#ffd682" stroke-opacity="0.45" stroke-width="5" stroke-linejoin="round"/>
+
+  <!-- Orbit ring, tilted -22 degrees -->
+  <ellipse cx="256" cy="244" rx="138" ry="54" fill="none"
+           stroke="url(#orbit)" stroke-width="17"
+           transform="rotate(-22 256 244)"/>
+
+  <!-- Nebula star (four-point sparkle) -->
+  <polygon points="256,136 283,217 346,244 283,271 256,352 229,271 166,244 229,217"
+           fill="url(#gold)"/>
+  <!-- Star core highlight -->
+  <polygon points="256,207 265,235 293,244 265,253 256,281 247,253 219,244 247,235"
+           fill="#fff7e0" fill-opacity="0.9"/>
+
+  <!-- Ember planet riding the orbit (upper right) -->
+  <circle cx="345" cy="173" r="20" fill="#ff5e62" stroke="#0b1026" stroke-width="6"/>
+
+  <!-- Small companion star, upper left inside the shield -->
+  <polygon points="176,142 181,153 192,158 181,163 176,174 171,163 160,158 171,153"
+           fill="#ffd682"/>
+</svg>

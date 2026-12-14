@@ -5,8 +5,10 @@
 // floating islands (left: launcher + workspaces, centre: clock,
 // right: network / CPU / memory / battery / system tray).
 //
-// Launcher button is the TEXT "AegisOS" — no logo image (the user will
-// supply the logo later).
+// Launcher button shows /usr/share/aegis/logo.png when present, with the
+// TEXT "AegisOS" always beside it (text-only fallback until a logo ships).
+// Accent colour, animation speed and bar style/position come from
+// ~/.config/aegis/customise.conf via Theme and apply live.
 //
 // Data sources (all local, no network calls from the shell):
 //   - Workspaces: Quickshell.Hyprland (Hyprland IPC singleton).
@@ -34,9 +36,11 @@ PanelWindow {
 
     signal launcherRequested()
     signal lockRequested()
+    signal customiseRequested()
 
     anchors {
-        top: true
+        top: theme.barPosition === "top"
+        bottom: theme.barPosition === "bottom"
         left: true
         right: true
     }
@@ -47,6 +51,13 @@ PanelWindow {
     Theme {
         id: theme
     }
+
+    // Bar style from customise.conf: islands (default floating pills),
+    // solid (opaque, squarer), minimal (transparent, borderless).
+    readonly property color islandColor: theme.barStyle === "minimal" ? "transparent" : theme.panel
+    readonly property real islandOpacity: theme.barStyle === "solid" ? 1.0 : 0.92
+    readonly property int islandRadius: theme.barStyle === "solid" ? 8 : theme.islandRadius
+    readonly property color islandBorder: theme.barStyle === "minimal" ? "transparent" : theme.border
 
     // ------------------------------------------------------------------
     // Clock. Qt.formatDate(t, fmt, locale) 3-arg form is broken on
@@ -203,11 +214,21 @@ PanelWindow {
         Rectangle {
             Layout.fillHeight: true
             implicitWidth: leftRow.implicitWidth + 20
-            radius: theme.islandRadius
-            color: theme.panel
-            opacity: 0.92
-            border.color: theme.border
+            radius: root.islandRadius
+            color: root.islandColor
+            opacity: root.islandOpacity
+            border.color: islandMouse.containsMouse ? theme.accent : root.islandBorder
             border.width: 1
+            scale: islandMouse.containsMouse ? 1.015 : 1.0
+            Behavior on border.color { ColorAnimation { duration: theme.durFast } }
+            Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
+
+            MouseArea {
+                id: islandMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+            }
 
             RowLayout {
                 id: leftRow
@@ -216,23 +237,45 @@ PanelWindow {
                 anchors.rightMargin: 10
                 spacing: 6
 
-                // Launcher button: TEXT "AegisOS", no logo image.
+                // Launcher button: logo image if present + "AegisOS" text.
                 Rectangle {
                     Layout.fillHeight: true
                     Layout.topMargin: 4
                     Layout.bottomMargin: 4
-                    implicitWidth: launcherLabel.implicitWidth + 18
+                    implicitWidth: launcherRow.implicitWidth + 18
                     radius: 8
                     color: launcherMouse.containsMouse ? theme.panelHover : "transparent"
+                    scale: launcherMouse.pressed ? 0.96 : 1.0
+                    Behavior on color { ColorAnimation { duration: theme.durFast } }
+                    Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
 
-                    Text {
-                        id: launcherLabel
+                    RowLayout {
+                        id: launcherRow
                         anchors.centerIn: parent
-                        text: "AegisOS"
-                        color: theme.gold
-                        font.family: theme.fontFamily
-                        font.pixelSize: 14
-                        font.bold: true
+                        spacing: 7
+                        Item {
+                            Layout.preferredWidth: barLogo.status === Image.Ready ? 20 : 0
+                            Layout.preferredHeight: 20
+                            visible: barLogo.status === Image.Ready
+                            Image {
+                                id: barLogo
+                                anchors.fill: parent
+                                source: "file://" + theme.logoPath
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true
+                                sourceSize.width: 40
+                                sourceSize.height: 40
+                            }
+                        }
+                        Text {
+                            id: launcherLabel
+                            text: "AegisOS"
+                            color: theme.accent
+                            font.family: theme.fontFamily
+                            font.pixelSize: 14
+                            font.bold: true
+                            Behavior on color { ColorAnimation { duration: theme.durStandard } }
+                        }
                     }
 
                     MouseArea {
@@ -267,9 +310,13 @@ PanelWindow {
                         Layout.bottomMargin: 5
                         implicitWidth: 26
                         radius: 7
-                        color: isActive ? theme.gold : (wsMouse.containsMouse ? theme.panelHover : "transparent")
-                        border.color: isActive ? theme.gold : (isOccupied ? theme.border : "transparent")
+                        color: isActive ? theme.accent : (wsMouse.containsMouse ? theme.panelHover : "transparent")
+                        border.color: isActive ? theme.accent : (isOccupied ? theme.border : "transparent")
                         border.width: 1
+                        scale: wsMouse.pressed ? 0.92 : (isActive ? 1.1 : 1.0)
+                        Behavior on color { ColorAnimation { duration: theme.durFast } }
+                        Behavior on border.color { ColorAnimation { duration: theme.durFast } }
+                        Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
 
                         Text {
                             anchors.centerIn: parent
@@ -299,11 +346,21 @@ PanelWindow {
         Rectangle {
             Layout.fillHeight: true
             implicitWidth: clockRow.implicitWidth + 24
-            radius: theme.islandRadius
-            color: theme.panel
-            opacity: 0.92
-            border.color: theme.border
+            radius: root.islandRadius
+            color: root.islandColor
+            opacity: root.islandOpacity
+            border.color: clockMouse.containsMouse ? theme.accent : root.islandBorder
             border.width: 1
+            scale: clockMouse.containsMouse ? 1.015 : 1.0
+            Behavior on border.color { ColorAnimation { duration: theme.durFast } }
+            Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
+
+            MouseArea {
+                id: clockMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+            }
 
             RowLayout {
                 id: clockRow
@@ -334,11 +391,21 @@ PanelWindow {
         Rectangle {
             Layout.fillHeight: true
             implicitWidth: rightRow.implicitWidth + 20
-            radius: theme.islandRadius
-            color: theme.panel
-            opacity: 0.92
-            border.color: theme.border
+            radius: root.islandRadius
+            color: root.islandColor
+            opacity: root.islandOpacity
+            border.color: rightMouse.containsMouse ? theme.accent : root.islandBorder
             border.width: 1
+            scale: rightMouse.containsMouse ? 1.015 : 1.0
+            Behavior on border.color { ColorAnimation { duration: theme.durFast } }
+            Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
+
+            MouseArea {
+                id: rightMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+            }
 
             RowLayout {
                 id: rightRow
@@ -372,6 +439,37 @@ PanelWindow {
                     font.pixelSize: 12
                 }
 
+                // Customise panel opener.
+                Rectangle {
+                    Layout.fillHeight: true
+                    Layout.topMargin: 4
+                    Layout.bottomMargin: 4
+                    implicitWidth: customiseLabel.implicitWidth + 16
+                    radius: 8
+                    color: customiseMouse.containsMouse ? theme.panelHover : "transparent"
+                    border.color: customiseMouse.containsMouse ? theme.accent : "transparent"
+                    border.width: 1
+                    scale: customiseMouse.pressed ? 0.96 : 1.0
+                    Behavior on color { ColorAnimation { duration: theme.durFast } }
+                    Behavior on border.color { ColorAnimation { duration: theme.durFast } }
+                    Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
+                    Text {
+                        id: customiseLabel
+                        anchors.centerIn: parent
+                        text: "Customise"
+                        color: theme.accent
+                        font.family: theme.fontFamily
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+                    MouseArea {
+                        id: customiseMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: root.customiseRequested()
+                    }
+                }
+
                 // System tray icons (StatusNotifier). Click activates
                 // the item; tray menus are not wired (see README).
                 Repeater {
@@ -382,9 +480,15 @@ PanelWindow {
                         height: 20
                         IconImage {
                             anchors.fill: parent
-                            source: Quickshell.iconPath(modelData.icon)
+                            // check=true: "" instead of the magenta/black
+                            // missing-texture checkerboard.
+                            source: Quickshell.iconPath(modelData.icon, true)
+                            visible: source !== ""
+                            scale: trayMouse.pressed ? 0.85 : 1.0
+                            Behavior on scale { NumberAnimation { duration: theme.durFast; easing.type: theme.easeStandard } }
                         }
                         MouseArea {
+                            id: trayMouse
                             anchors.fill: parent
                             onClicked: modelData.activate()
                         }

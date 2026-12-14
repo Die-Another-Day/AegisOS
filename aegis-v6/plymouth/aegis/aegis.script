@@ -1,49 +1,114 @@
-# aegis.script — AegisOS Plymouth boot theme (text-only).
+# aegis.script — AegisOS Plymouth boot theme (Nebula, Phase 0A).
 #
-# Centred "AegisOS" text fading in and out over a twinkling
-# starfield, in the style of the stock fade-in theme. No image files:
-# the title and the stars are rendered from text, so the theme works
-# with nothing but this script.
+# Logo + title fade in over a twinkling starfield on a navy gradient,
+# with a gold progress bar under the title. Assets in this theme dir:
+#   logo.png            512x512 shield/star logo (bundled as a real file
+#                       so it is inside the initramfs; see README.md)
+#   progress-track.png  360x8 translucent bar track
+#   progress-fill.png   360x8 gold->orange bar fill
+# Every asset is null-checked: if a file is missing the theme degrades
+# (text-only / no bar) instead of breaking the boot splash.
 #
-# Logo slot: if logo.png exists in this theme directory (the build
-# installs it as a symlink to /usr/share/aegis/logo.png), the logo is
-# shown centred above the title, scaled to at most 240 px wide. If
-# there is no logo file yet, the theme is text-only and nothing breaks
-# (Image() returns null for a missing file, and the null check below
-# skips the logo entirely).
+# Animation timing (refresh callback runs ~50x/sec, as in the stock
+# fade-in theme): logo fades in over ~1.2 s, title follows ~0.5 s
+# later, subtitle + progress bar last; after that the logo/title only
+# "breathe" gently between 92% and 100% opacity (no full fade-out).
+# Per-frame work is opacity changes on ~40 sprites; the progress fill
+# image is re-scaled only when its displayed width changes by >= 2 px,
+# so software rendering stays cheap.
 #
-# API notes (Plymouth script plugin, as in the stock script theme):
-#   Image.Text(text, red, green, blue, alpha, font, align) renders
-#   text with a Pango font description ("Sans Bold 64").
-#   Image("logo.png") loads from this theme's ImageDir; a missing
-#   file yields null, which is falsy in `if`.
-#   Math.Random() / Math.Int() / Math.Cos() / Math.Sin() are provided
-#   by the script math library.
+# Progress: Plymouth.SetBootProgressFunction reports real progress
+# (0..1) when the system provides it. Some boots report nothing, so a
+# simulated creep (reaching 85% after ~30 s, never completing) is
+# blended underneath with max() — the bar always moves, never lies
+# about being finished, and snaps to full on quit.
 
-Window.SetBackgroundTopColor (0.02, 0.03, 0.09);
-Window.SetBackgroundBottomColor (0.05, 0.07, 0.16);
+Window.SetBackgroundTopColor (0.043, 0.063, 0.149);     # #0b1026 navy
+Window.SetBackgroundBottomColor (0.078, 0.106, 0.239);  # #141b3d panel
 
 status = "normal";
 tick = 0;
+real_progress = 0;
+display_progress = 0;
+bar_w = 360;
+bar_last_w = -1;
 
-# --- Title ---------------------------------------------------------------
-title.image = Image.Text ("AegisOS", 0.96, 0.93, 0.85, 1, "Sans Bold 64");
+fun clamp01 (v)
+  {
+    if (v < 0)
+      return 0;
+    if (v > 1)
+      return 1;
+    return v;
+  }
+
+fun smoothstep (v)
+  {
+    v = clamp01 (v);
+    return v * v * (3 - 2 * v);
+  }
+
+# --- Layout: centred stack logo / title / subtitle / progress bar --------
+win_w = Window.GetWidth();
+win_h = Window.GetHeight();
+centre_x = Window.GetX() + win_w / 2;
+
+title.image = Image.Text ("AegisOS", 0.96, 0.93, 0.85, 1, "Sans Bold 54");
 title.sprite = Sprite (title.image);
-title.angle = 0;
-title.x = Window.GetX() + Window.GetWidth() / 2 - title.image.GetWidth() / 2;
-title.y = Window.GetY() + Window.GetHeight() * 0.42 - title.image.GetHeight() / 2;
-title.sprite.SetPosition (title.x, title.y, 10);
+subtitle.image = Image.Text ("N E B U L A", 1, 0.84, 0.51, 1, "Sans 20");
+subtitle.sprite = Sprite (subtitle.image);
 
-# --- Logo (optional; see the header comment) -----------------------------
 logo.image = Image ("logo.png");
+logo_h = 0;
 if (logo.image)
   {
-    if (logo.image.GetWidth() > 240)
-      logo.image = logo.image.Scale (240, logo.image.GetHeight() * 240 / logo.image.GetWidth());
+    logo_target = 240;
+    if (logo_target > win_h * 0.30)
+      logo_target = Math.Int (win_h * 0.30);
+    if (logo.image.GetWidth() != logo_target)
+      logo.image = logo.image.Scale (logo_target,
+                                     logo.image.GetHeight() * logo_target / logo.image.GetWidth());
     logo.sprite = Sprite (logo.image);
-    logo.x = Window.GetX() + Window.GetWidth() / 2 - logo.image.GetWidth() / 2;
-    logo.y = title.y - logo.image.GetHeight() - 28;
-    logo.sprite.SetPosition (logo.x, logo.y, 10);
+    logo_h = logo.image.GetHeight();
+  }
+
+if (bar_w > win_w * 0.5)
+  bar_w = Math.Int (win_w * 0.5);
+bar.track_image = Image ("progress-track.png");
+bar.fill_image = Image ("progress-fill.png");
+if (bar.track_image)
+  {
+    bar.track_sprite = Sprite (bar.track_image.Scale (bar_w, 8));
+  }
+if (bar.fill_image)
+  {
+    bar.fill_sprite = Sprite (bar.fill_image.Scale (1, 8));
+  }
+
+stack_h = logo_h + 24 + title.image.GetHeight() + 10 + subtitle.image.GetHeight() + 40 + 8;
+stack_y = Window.GetY() + win_h / 2 - stack_h / 2;
+if (logo.sprite)
+  {
+    logo.sprite.SetPosition (centre_x - logo.image.GetWidth() / 2, stack_y, 10);
+    logo.sprite.SetOpacity (0);
+  }
+title.y = stack_y + logo_h + 24;
+title.sprite.SetPosition (centre_x - title.image.GetWidth() / 2, title.y, 10);
+title.sprite.SetOpacity (0);
+subtitle.y = title.y + title.image.GetHeight() + 10;
+subtitle.sprite.SetPosition (centre_x - subtitle.image.GetWidth() / 2, subtitle.y, 10);
+subtitle.sprite.SetOpacity (0);
+bar.y = subtitle.y + subtitle.image.GetHeight() + 40;
+bar.x = centre_x - bar_w / 2;
+if (bar.track_sprite)
+  {
+    bar.track_sprite.SetPosition (bar.x, bar.y, 10);
+    bar.track_sprite.SetOpacity (0);
+  }
+if (bar.fill_sprite)
+  {
+    bar.fill_sprite.SetPosition (bar.x, bar.y, 11);
+    bar.fill_sprite.SetOpacity (0);
   }
 
 # --- Stars ---------------------------------------------------------------
@@ -54,34 +119,78 @@ star_images[1] = Image.Text ("*", 1, 1, 1, 1, "Sans Bold 9");
 star_images[2] = Image.Text ("*", 1, 1, 1, 1, "Sans Bold 13");
 star_images[3] = Image.Text ("*", 0.85, 0.9, 1, 1, "Sans Bold 9");
 
-for (i = 0; i < 42; i++)
+for (i = 0; i < 36; i++)
   {
     stars[i].image = star_images[Math.Int (Math.Random () * 4)];
     stars[i].sprite = Sprite (stars[i].image);
-    stars[i].x = Window.GetX() + Math.Random () * Window.GetWidth();
-    stars[i].y = Window.GetY() + Math.Random () * Window.GetHeight();
+    stars[i].x = Window.GetX() + Math.Random () * win_w;
+    stars[i].y = Window.GetY() + Math.Random () * win_h;
     stars[i].phase = Math.Random () * 6.28;
     stars[i].speed = 0.4 + Math.Random () * 1.6;
     stars[i].sprite.SetPosition (stars[i].x, stars[i].y, 1);
   }
 
-# --- Refresh: title fade + star twinkle ----------------------------------
+# --- Progress --------------------------------------------------------------
+fun boot_progress_callback (duration, progress)
+  {
+    if (progress > global.real_progress)
+      global.real_progress = clamp01 (progress);
+  }
+
+Plymouth.SetBootProgressFunction (boot_progress_callback);
+
+fun update_progress_bar ()
+  {
+    simulated = global.tick / 1500;          # ~30 s to reach the cap
+    if (simulated > 0.85)
+      simulated = 0.85;
+    target = global.real_progress;
+    if (simulated > target)
+      target = simulated;
+    if (target < global.display_progress)
+      target = global.display_progress;      # never move backwards
+    global.display_progress += (target - global.display_progress) * 0.08;
+    if (bar.fill_sprite)
+      {
+        fill_w = Math.Int (global.bar_w * global.display_progress);
+        if (fill_w < 1)
+          fill_w = 1;
+        # Re-scale only on a visible change: Scale() allocates an image,
+        # doing it every refresh would waste CPU on software rendering.
+        if (fill_w - global.bar_last_w >= 2 || fill_w == global.bar_w)
+          {
+            if (fill_w != global.bar_last_w)
+              {
+                bar.fill_sprite.SetImage (bar.fill_image.Scale (fill_w, 8));
+                global.bar_last_w = fill_w;
+              }
+          }
+      }
+  }
+
+# --- Refresh: staged fade-in, gentle breathing, star twinkle --------------
 fun refresh_callback ()
   {
-    tick++;
-    if (status == "normal")
+    global.tick++;
+    if (global.status == "normal")
       {
-        title.angle += ((2 * 3.14) / 50) * 0.5;  # 0.5 Hz, stock fade-in rate
-        opacity = (Math.Cos (title.angle) + 1) / 2;
-        opacity *= 0.65;
-        opacity += 0.35;
-        title.sprite.SetOpacity (opacity);
+        breathe = 0.96 + 0.04 * Math.Sin (global.tick * 0.03);
+        logo_opacity = smoothstep (global.tick / 60) * breathe;
+        title_opacity = smoothstep ((global.tick - 25) / 50) * breathe;
+        rest_opacity = smoothstep ((global.tick - 45) / 50);
         if (logo.sprite)
-          logo.sprite.SetOpacity (opacity);
+          logo.sprite.SetOpacity (logo_opacity);
+        title.sprite.SetOpacity (title_opacity);
+        subtitle.sprite.SetOpacity (rest_opacity);
+        if (bar.track_sprite)
+          bar.track_sprite.SetOpacity (rest_opacity);
+        if (bar.fill_sprite)
+          bar.fill_sprite.SetOpacity (rest_opacity);
+        update_progress_bar ();
       }
     for (i = 0; stars[i]; i++)
       {
-        star_opacity = 0.2 + 0.7 * (0.5 + 0.5 * Math.Sin (tick * 0.05 * stars[i].speed + stars[i].phase));
+        star_opacity = 0.2 + 0.7 * (0.5 + 0.5 * Math.Sin (global.tick * 0.05 * stars[i].speed + stars[i].phase));
         stars[i].sprite.SetOpacity (star_opacity);
       }
   }
@@ -89,8 +198,8 @@ fun refresh_callback ()
 Plymouth.SetRefreshFunction (refresh_callback);
 
 # --- Password prompt (disk unlock) ---------------------------------------
-# Text-only: the prompt is rendered as text and the typed password
-# shows as a centred row of "*" bullets. No box/lock/entry images.
+# The prompt is rendered as text and the typed password shows as a
+# centred row of "*" bullets. Logo/title/bar hide while prompting.
 fun display_normal_callback ()
   {
     global.status = "normal";
@@ -104,8 +213,13 @@ fun display_password_callback (prompt, bullets)
   {
     global.status = "password";
     title.sprite.SetOpacity (0);
+    subtitle.sprite.SetOpacity (0);
     if (logo.sprite)
       logo.sprite.SetOpacity (0);
+    if (bar.track_sprite)
+      bar.track_sprite.SetOpacity (0);
+    if (bar.fill_sprite)
+      bar.fill_sprite.SetOpacity (0);
     if (!dialog.prompt_sprite)
       {
         dialog.prompt_sprite = Sprite ();
@@ -153,10 +267,19 @@ fun hide_message_callback (text)
 Plymouth.SetDisplayMessageFunction (display_message_callback);
 Plymouth.SetHideMessageFunction (hide_message_callback);
 
-# --- Quit: leave the title fully visible as the desktop takes over -------
+# --- Quit: full bar, everything opaque as the desktop takes over ----------
 fun quit_callback ()
   {
+    global.display_progress = 1;
+    if (bar.fill_sprite)
+      {
+        bar.fill_sprite.SetImage (bar.fill_image.Scale (global.bar_w, 8));
+        bar.fill_sprite.SetOpacity (1);
+      }
+    if (bar.track_sprite)
+      bar.track_sprite.SetOpacity (1);
     title.sprite.SetOpacity (1);
+    subtitle.sprite.SetOpacity (1);
     if (logo.sprite)
       logo.sprite.SetOpacity (1);
   }

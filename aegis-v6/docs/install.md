@@ -15,8 +15,12 @@ to run it:
 
 - x86-64 machine or VM, 2 GiB RAM minimum (4 GiB recommended),
   a target disk of at least 16 GiB for installation.
-- UEFI or BIOS firmware. **Secure Boot must be off** — AegisOS does
-  not ship a signed shim yet.
+- UEFI or BIOS firmware. Secure Boot: the **installed** system gets
+  Debian's signed shim chain on its ESP (Phase 0A), so Secure Boot
+  may stay on there — unproven on real hardware/VirtualBox, turn it
+  off if firmware blocks the boot. The **live image** itself boots
+  via BIOS GRUB, so Secure Boot does not apply to it (see
+  [phase0a.md](phase0a.md)).
 - Internet during installation is recommended: the shipped v6.0.0
   image predates the installer, and the installer downloads its
   tools (rsync, GRUB, cryptsetup, …) before touching anything. If

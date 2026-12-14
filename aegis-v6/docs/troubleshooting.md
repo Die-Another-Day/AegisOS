@@ -15,9 +15,12 @@
 
 ## No mouse cursor in VirtualBox / QEMU
 
-AegisOS uses software cursors deliberately (the DRM hardware
-cursor plane failed on QEMU virtio-vga and VirtualBox VMSVGA). If
-the cursor is missing: use the VM's own display (not serial),
+In VMs AegisOS uses software cursors deliberately (the DRM hardware
+cursor plane failed on QEMU virtio-vga and VirtualBox VMSVGA);
+bare metal uses hardware cursors. Detection is automatic
+(`aegis-customise-apply --show` shows the effective setting; force
+with `hardware_cursors=off` in `~/.config/aegis/customise.conf`).
+If the cursor is missing: use the VM's own display (not serial),
 QEMU with `-vga virtio`, and make sure you are on the current
 scripts (`sudo bash /tmp/bootstrap-update.sh` after downloading
 it — see [updating.md](updating.md)). Click inside the VM window

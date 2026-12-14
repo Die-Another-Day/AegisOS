@@ -39,7 +39,13 @@ disk/allocation, missing/wrong confirmation — and for alongside:
 MBR/non-Windows disks, BitLocker, hibernated/dirty NTFS (Fast
 Startup), and shrinks below the ntfsresize minimum plus margin.
 BACK UP WINDOWS FIRST: partition shrinking is well-tested but never
-risk-free, and Secure Boot must be off (signed shim unsupported).
+risk-free. Secure Boot: the installer lays Debian's Microsoft-signed
+shim + MokManager + Debian-signed GRUB on the ESP (Phase 0A), so
+Secure Boot may stay ON for the stock signed kernel — but this chain
+is not yet proven on real hardware or VirtualBox, and MOK enrollment
+for your own signed code needs the blue MokManager screen at reboot
+(see aegis-mok-enroll). If Secure Boot blocks the boot, turn it off
+in firmware and report it; nothing else changes.
 
 Non-interactive use (testing/automation):
   aegis-install --disk /dev/sdb --user eeshan --hostname aegis \
@@ -791,6 +797,12 @@ def missing_tools(encrypt, alongside=False):
     if encrypt and not os.path.exists(
             "/usr/share/initramfs-tools/hooks/cryptroot"):
         missing.append("cryptsetup-initramfs hook")
+    # Phase 0A Secure Boot chain (shim + signed GRUB) for the ESP.
+    if not os.path.exists("/usr/lib/shim/shimx64.efi.signed"):
+        missing.append("shim-signed (Secure Boot shim)")
+    if not os.path.exists(
+            "/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed"):
+        missing.append("grub-efi-amd64-signed (signed GRUB)")
     return missing
 
 
@@ -800,7 +812,8 @@ def ensure_tools(encrypt, alongside=False):
         print("installer tools: all present")
         return
     pkgs = ["fdisk", "dosfstools", "rsync", "zstd", "grub-common", "grub2-common",
-            "grub-pc-bin", "grub-efi-amd64-bin", "efibootmgr"]
+            "grub-pc-bin", "grub-efi-amd64-bin", "efibootmgr",
+            "shim-signed", "grub-efi-amd64-signed", "mokutil"]
     if encrypt:
         pkgs += ["cryptsetup", "cryptsetup-initramfs"]
     if alongside:
@@ -1073,7 +1086,7 @@ def configure_target(cfg, uuids):
 
     # user account + desktop config carried over from analyst
     chroot_run(["useradd", "-m", "-s", "/bin/bash",
-                "-G", "sudo,adm,cdrom,dip,plugdev,netdev", cfg["user"]])
+                "-G", "sudo,adm,cdrom,dip,plugdev,netdev,audio,video,render,input,bluetooth", cfg["user"]])
     chroot_run(["chpasswd"],
                input_bytes=f"{cfg['user']}:{cfg['password']}\n".encode())
     analyst_cfg = f"{t}/home/analyst/.config"
@@ -1109,7 +1122,7 @@ def configure_target(cfg, uuids):
         'GRUB_DEFAULT=0\n'
         'GRUB_TIMEOUT=5\n'
         'GRUB_DISTRIBUTOR="AegisOS"\n'
-        'GRUB_CMDLINE_LINUX_DEFAULT="splash"\n'
+        'GRUB_CMDLINE_LINUX_DEFAULT="splash apparmor=1 security=apparmor"\n'
         'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"\n')
     if cfg.get("mode") == "alongside":
         # Dual-boot: let update-grub/os-prober add Windows.
@@ -1118,6 +1131,73 @@ def configure_target(cfg, uuids):
     # no stale resume device
     resume = f"{t}/etc/initramfs-tools/conf.d/resume"
     write_file(resume, "RESUME=none\n")
+
+
+def install_shim_chain(disk, esp, alongside):
+    """Lay the Secure Boot chain on the ESP (Phase 0A).
+
+    Debian layout: EFI/AegisOS/shimx64.efi (Microsoft-signed shim)
+    loads grubx64.efi (Debian-signed GRUB) from the same directory;
+    mmx64.efi is MokManager for MOK enrollment. Whole-disk installs
+    also get the removable-media fallback EFI/BOOT/BOOTX64.EFI=shim
+    (+ grubx64.efi/mmx64.efi beside it, which is where shim looks).
+    Alongside installs NEVER touch EFI/BOOT (it may be Microsoft's and
+    must stay byte-identical). When the installer session booted via
+    UEFI, an NVRAM entry pointing at the SHIM is created (an entry
+    pointing straight at signed GRUB would bypass shim and fail
+    Secure Boot, since Debian's key is not in the firmware db).
+    Returns True if the chain was installed. Missing shim files (old
+    image, apt unavailable) warn and continue unsigned: the system
+    still boots with Secure Boot off, exactly as before Phase 0A.
+    """
+    srcs = {
+        "shimx64.efi": f"{TARGET}/usr/lib/shim/shimx64.efi.signed",
+        "mmx64.efi": f"{TARGET}/usr/lib/shim/mmx64.efi.signed",
+        "fbx64.efi": f"{TARGET}/usr/lib/shim/fbx64.efi.signed",
+        "grubx64.efi":
+            f"{TARGET}/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
+    }
+    missing = [n for n, p in srcs.items()
+               if n != "fbx64.efi" and not os.path.isfile(p)]
+    if missing:
+        print("warning: Secure Boot shim chain NOT installed "
+              f"(missing in target: {', '.join(missing)}); "
+              "Secure Boot must stay OFF for this install")
+        return False
+    esp_root = f"{TARGET}/boot/efi"
+    aegis_dir = f"{esp_root}/EFI/AegisOS"
+    os.makedirs(aegis_dir, exist_ok=True)
+    for name, src in srcs.items():
+        if os.path.isfile(src):
+            shutil.copyfile(src, f"{aegis_dir}/{name}")
+    if not alongside:
+        boot_dir = f"{esp_root}/EFI/BOOT"
+        os.makedirs(boot_dir, exist_ok=True)
+        shutil.copyfile(srcs["shimx64.efi"], f"{boot_dir}/BOOTX64.EFI")
+        for name in ("grubx64.efi", "mmx64.efi"):
+            shutil.copyfile(srcs[name], f"{boot_dir}/{name}")
+    print("Secure Boot chain installed: EFI/AegisOS/shimx64.efi -> "
+          "grubx64.efi (Debian-signed) + mmx64.efi (MokManager)"
+          + ("" if alongside else
+             "; removable fallback EFI/BOOT/BOOTX64.EFI = shim"))
+    if os.path.isdir("/sys/firmware/efi"):
+        m = re.search(r"(\d+)$", esp)
+        if m:
+            rc, out = run(
+                ["efibootmgr", "--create", "--disk", disk,
+                 "--part", m.group(1),
+                 "--loader", r"\EFI\AegisOS\shimx64.efi",
+                 "--label", "AegisOS (Secure Boot)"],
+                check=False, timeout=120)
+            if rc != 0:
+                print("warning: could not create the shim NVRAM entry "
+                      f"({out.strip()[-300:]}); pick EFI/AegisOS/"
+                      "shimx64.efi in the firmware boot menu")
+    else:
+        print("note: installer session did not boot via UEFI, so no "
+              "shim NVRAM entry was created; the ESP files are in "
+              "place for the firmware boot menu")
+    return True
 
 
 def install(cfg):
@@ -1305,6 +1385,10 @@ def install(cfg):
             print(out[-2000:])
             if rc != 0:
                 raise InstallError("grub-install (BIOS) failed")
+        # Phase 0A: shim chain AFTER grub-install (which writes the
+        # unsigned grubx64.efi / fallback we replace or sit beside),
+        # BEFORE update-grub. Alongside mode never touches EFI/BOOT.
+        install_shim_chain(disk, esp, alongside)
         rc, out = chroot_run(["update-grub"], check=False, timeout=600)
         print(out[-2000:])
         if rc != 0:
@@ -1383,7 +1467,9 @@ def install(cfg):
     if alongside:
         print("Shut down (sudo poweroff) and boot this disk via UEFI; "
               "choose AegisOS or Windows Boot Manager in GRUB. "
-              "Secure Boot must stay off.")
+              "Secure Boot may stay on (shim chain installed; "
+              "unproven on real hardware - if it blocks the boot, "
+              "turn Secure Boot off and report it).")
     else:
         print("Shut down (sudo poweroff), make this disk the boot "
               "disk, and boot it.")
@@ -1469,7 +1555,8 @@ def main():
               + "; existing ESP reused, Microsoft files kept")
         print("  WARNING:  back up your Windows data first. "
               "Shrinking is never risk-free; first Windows boot "
-              "may run a disk check. Secure Boot must be off.")
+              "may run a disk check. Secure Boot may stay on "
+              "(shim chain; unproven on real hardware).")
         phrase = (f"SHRINK {cfg['disk']}" if plan["shrink"]
                   else f"INSTALL ALONGSIDE {cfg['disk']}")
     else:

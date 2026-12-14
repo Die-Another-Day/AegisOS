@@ -1,0 +1,64 @@
+#!/bin/bash
+# aegis-mok-enroll — Machine Owner Key (MOK) helper for Secure Boot.
+#
+# AegisOS ships Debian's Microsoft-signed shim + Debian-signed GRUB +
+# Debian-signed kernel, so Secure Boot works WITHOUT any MOK for the
+# stock system. A MOK is only needed if YOU sign your own kernel,
+# initramfs tools or out-of-tree modules and want shim to trust them.
+#
+# Security rules (deliberate):
+#   * This helper NEVER generates a signing key on the device. Generate
+#     your key pair OFFLINE on a machine you control, keep the private
+#     key offline, and bring only the public certificate (DER) here.
+#     The same rule applies to the AegisOS update-signing key: it lives
+#     offline with the maintainer and is never created on a device.
+#   * Enrollment is not complete until you confirm it at the blue
+#     MokManager screen on the next reboot (physical presence). That
+#     screen is firmware/shim UI — it cannot be automated from here,
+#     and on real hardware it looks different from QEMU/OVMF.
+#
+# Usage (root, UEFI boot required):
+#   sudo aegis-mok-enroll status
+#   sudo aegis-mok-enroll import /path/to/your-cert.der
+#   sudo aegis-mok-enroll list
+set -u
+
+die() { echo "aegis-mok-enroll: $*" >&2; exit 1; }
+
+command -v mokutil >/dev/null 2>&1 || die "mokutil is not installed in this image"
+
+case "${1:-status}" in
+  status)
+    if [ ! -d /sys/firmware/efi ]; then
+      echo "Not booted via UEFI (no /sys/firmware/efi) — Secure Boot/MOK do not apply to this boot."
+      echo "Boot via UEFI (installer disk / ESP) to use Secure Boot."
+      exit 0
+    fi
+    mokutil --sb-state || true
+    echo "--- enrolled MOKs ---"
+    mokutil --list-enrolled 2>/dev/null | grep -E 'SHA1 Fingerprint|Subject:' || echo "(none readable)"
+    echo "--- pending (awaiting MokManager confirmation) ---"
+    mokutil --list-new 2>/dev/null | grep -E 'SHA1 Fingerprint|Subject:' || echo "(none)"
+    ;;
+  import)
+    [ "$(id -u)" = 0 ] || die "import needs root: sudo aegis-mok-enroll import <cert.der>"
+    [ -d /sys/firmware/efi ] || die "not booted via UEFI — cannot queue a MOK enrollment"
+    cert="${2:-}"
+    [ -n "$cert" ] && [ -f "$cert" ] || die "usage: sudo aegis-mok-enroll import /path/to/your-cert.der (public cert only, DER format)"
+    case "$cert" in
+      *.key|*.pem.key|*private*) die "that looks like a PRIVATE key — never bring private signing keys onto the device; import the public .der certificate only" ;;
+    esac
+    echo "Queueing MOK enrollment for: $cert"
+    echo "mokutil will ask you to set a one-time enrollment password."
+    echo "On the NEXT REBOOT, shim shows the blue MokManager screen:"
+    echo "  Enroll MOK -> Continue -> Yes -> enter that password -> Reboot."
+    echo "If you skip it, nothing is enrolled and the request stays pending."
+    mokutil --import "$cert"
+    ;;
+  list)
+    echo "--- enrolled ---"; mokutil --list-enrolled 2>/dev/null || true
+    echo "--- pending ---";  mokutil --list-new 2>/dev/null || true
+    ;;
+  *)
+    echo "usage: aegis-mok-enroll [status|import <cert.der>|list]" >&2; exit 1 ;;
+esac

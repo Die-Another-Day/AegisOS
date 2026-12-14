@@ -6,6 +6,20 @@
 # Default boot is still CLI + web console on http://127.0.0.1:8000;
 # lab is OFF until aegis-lab --enable; GUI starts only via `aegis-gui`.
 #
+# Phase 0A (2026-12-13): signed shim/Secure Boot chain (installer puts
+# shim+mm+signed GRUB on the ESP), PipeWire/WirePlumber audio, BlueZ,
+# power-profiles-daemon, extra firmware, Flatpak (+Flathub remote file),
+# AppArmor, greetd+tuigreet INSTALLED BUT DISABLED (opt-in via
+# `sudo aegis-greeter enable`; default tty1/serial flow unchanged),
+# breeze cursor theme with VM-vs-bare-metal cursor detection
+# (~/.config/aegis/customise.conf), essential desktop apps, and a
+# package manifest. Every added package name was verified against the
+# Debian trixie indices (main/contrib/non-free/non-free-firmware,
+# 2026-12-13); bluetuith does NOT exist in trixie (blueman ships
+# instead) and bibata-cursor-theme is 178 MB installed (breeze is
+# 30 MB). See docs/phase0a.md. Real-hardware / Secure Boot / VirtualBox
+# behaviour of the new pieces is UNPROVEN until tested there.
+#
 # BUILD METHOD (changed from v5): fakechroot debootstrap DIES on trixie
 # (glibc 2.41 > host 2.39, second stage aborts with stack smashing).
 # This script uses plain ROOT debootstrap (sudo) + sudo chroot instead.
@@ -164,6 +178,13 @@ apt-get install -y -t trixie-backports \
 # whole transaction ("held broken packages"). Both packages exist in
 # backports at matching versions, so request them from backports
 # explicitly with the /release suffix.
+# Backports-drift fix 2 (Phase 0A clean build, 2026-12-13): the first
+# install also pulls backports PipeWire libs (libpipewire-0.3-0t64 /
+# libspa-0.2-modules 1.6.9) and libelf1t64 0.196, so the trixie
+# pipewire/wireplumber/libspa-0.2-bluetooth 1.4.2 + libdw1t64 0.192
+# refuse the transaction. Request the whole PipeWire family and
+# libdw1t64 from backports explicitly (dry-run verified in the failed
+# rootfs before this fix was applied).
 apt-get install -y --no-install-recommends \
   linux-image-amd64 systemd systemd-sysv openssh-server dbus dbus-x11 \
   python3 python3-pil libjpeg62-turbo python3-gi python3-gi-cairo gir1.2-gtk-3.0 \
@@ -183,7 +204,42 @@ apt-get install -y --no-install-recommends \
   gdisk ntfs-3g os-prober \
   plymouth plymouth-themes qml6-module-qtmultimedia \
   qml6-module-qtquick qml6-module-qtquick-layouts qml6-module-qtquick-controls qml6-module-qtquick-templates \
-  thunar
+  thunar \
+  shim-signed grub-efi-amd64-signed mokutil \
+  pipewire/trixie-backports wireplumber/trixie-backports pipewire-pulse/trixie-backports \
+  libspa-0.2-bluetooth/trixie-backports pipewire-bin/trixie-backports \
+  libpipewire-0.3-modules/trixie-backports libwireplumber-0.5-0/trixie-backports \
+  libdw1t64/trixie-backports pavucontrol alsa-utils \
+  bluez blueman power-profiles-daemon \
+  firmware-realtek firmware-iwlwifi firmware-amd-graphics \
+  flatpak xdg-desktop-portal-gtk apparmor apparmor-profiles \
+  greetd tuigreet breeze-cursor-theme \
+  mousepad ristretto mpv xarchiver qalculate-gtk network-manager-gnome \
+  zip unzip 7zip git nano vim-tiny
+# Phase 0A package notes (installed sizes from the trixie indices;
+# network-manager + firmware-linux were already above, not duplicated;
+# firmware-amd-graphics was already pulled in by firmware-linux-nonfree
+# and is now explicit):
+#  Secure Boot: shim-signed 1.0MB + grub-efi-amd64-signed 9.5MB +
+#   mokutil 0.1MB. Audio: pipewire/wireplumber/pipewire-pulse/
+#   libspa-0.2-bluetooth ~2.5MB + pavucontrol 1.2MB (kept: the only
+#   practical GUI mixer; wpctl is CLI-only) + alsa-utils 2.7MB.
+#  bluez 4.8MB + blueman 4.2MB (bluetuith is NOT in trixie).
+#  power-profiles-daemon 0.2MB. Firmware: realtek 19MB, iwlwifi 114MB
+#   (large, but without it most Intel laptops have no Wi-Fi at all),
+#   amd-graphics 92MB (already shipped via firmware-linux).
+#  flatpak 8.4MB + xdg-desktop-portal-gtk 0.7MB (file chooser for
+#   Flatpak apps; the Hyprland portal stays masked, see below).
+#  apparmor 3.1MB + apparmor-profiles 0.4MB.
+#  greetd 1.3MB + tuigreet 4.2MB (disabled by default, see below).
+#  breeze-cursor-theme 30MB (bibata-cursor-theme is 178MB — rejected).
+#  Apps, lightest verified picks: mousepad 1.9MB (geany 5.0MB),
+#   ristretto 1.2MB (eog 10.3MB; imv 0.3MB is keyboard-only),
+#   mpv 3.5MB (+ffmpeg libs), xarchiver 1.7MB (file-roller 4.9MB),
+#   qalculate-gtk 7.5MB (gnome-calculator 7.6MB + libadwaita),
+#   network-manager-gnome (nm-applet), zip/unzip, 7zip 7.0MB
+#   (p7zip-full is a transitional shell depending on 7zip),
+#   git 49MB (dev/security workflow), nano 2.8MB, vim-tiny 1.8MB.
 # nikto lives in non-free (sources.list has it above).
 apt-get install -y --no-install-recommends nikto || echo "NIKTO_INSTALL_FAILED (non-free may be unavailable; aegis-tools still lists it)"
 # Version pins (PLAN §10: backports drift). Fail loudly on a wrong major.
@@ -212,6 +268,21 @@ chown -R analyst:analyst /home/analyst
 mkdir -p /var/log/journal
 printf 'auto lo\niface lo inet loopback\n' > /etc/network/interfaces
 systemctl enable NetworkManager 2>/dev/null || true
+# Phase 0A services. PipeWire is a USER service: enable it globally
+# (socket-activated per user session, incl. analyst and installed users).
+systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || \
+  echo "PIPEWIRE_GLOBAL_ENABLE_FAILED (see log)"
+systemctl enable bluetooth.service 2>/dev/null || echo "BLUETOOTH_ENABLE_FAILED (see log)"
+systemctl enable power-profiles-daemon.service 2>/dev/null || echo "PPD_ENABLE_FAILED (see log)"
+systemctl enable apparmor.service 2>/dev/null || echo "APPARMOR_ENABLE_FAILED (see log)"
+# greetd: installed + configured (host-side below) but DISABLED by
+# default — enabling it would take over VT1 and break the tty1/serial
+# login + aegis-gui flow (and the QEMU test harness). Opt in with
+# `sudo aegis-greeter enable`. Explicit disable also overrides any
+# postinst preset that tried to enable it.
+systemctl disable greetd.service 2>/dev/null || true
+# Desktop groups for the live user (audio/video/render/input/bluetooth).
+usermod -aG audio,video,render,input,bluetooth,netdev analyst 2>/dev/null || true
 # Lab users (created here in the clean build; setup-v6.sh recreates them idempotently)
 id labweb 2>/dev/null || useradd -r -d /srv/labapp -s /usr/sbin/nologin labweb
 id labuser 2>/dev/null || useradd -m -s /bin/bash labuser
@@ -277,7 +348,7 @@ fi
 
 # --- Install ALL aegis-* CLI helpers (always, from src/bin, so none is stale)
 sudo mkdir -p "$ROOTFS/usr/local/bin"
-for h in aegis-gui aegis-autostart aegis-wallpaper aegis-status aegis-logs aegis-net aegis-drivers aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools aegis-install; do
+for h in aegis-gui aegis-autostart aegis-wallpaper aegis-status aegis-logs aegis-net aegis-drivers aegis-lab aegis-ir aegis-fim aegis-lab-reset-flags aegis-update aegis-tools aegis-install aegis-mok-enroll aegis-greeter aegis-customise-apply; do
   if [ -f "$SRC/src/bin/$h" ]; then sudo cp "$SRC/src/bin/$h" "$ROOTFS/usr/local/bin/$h"; sudo chmod 755 "$ROOTFS/usr/local/bin/$h";
   elif [ -f "$SRC/bin/$h" ]; then sudo cp "$SRC/bin/$h" "$ROOTFS/usr/local/bin/$h"; sudo chmod 755 "$ROOTFS/usr/local/bin/$h";
   else die "missing helper: bin/$h (checked src/bin and bin)"; fi
@@ -291,6 +362,15 @@ done
 [ -x "$ROOTFS/usr/sbin/sgdisk" ] || die "sgdisk missing from rootfs (aegis-install alongside path)"
 [ -x "$ROOTFS/usr/sbin/ntfsresize" ] || die "ntfsresize missing from rootfs (aegis-install alongside path)"
 [ -x "$ROOTFS/usr/bin/os-prober" ] || die "os-prober missing from rootfs (aegis-install dual-boot menu)"
+# Phase 0A Secure Boot chain must be in the rootfs for aegis-install to
+# lay shim + MokManager + signed GRUB onto the ESP.
+[ -f "$ROOTFS/usr/lib/shim/shimx64.efi.signed" ] || die "shimx64.efi.signed missing from rootfs (shim-signed not installed)"
+[ -f "$ROOTFS/usr/lib/shim/mmx64.efi.signed" ] || die "mmx64.efi.signed missing from rootfs (shim-helpers-amd64-signed not installed)"
+[ -f "$ROOTFS/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed" ] || die "signed grubx64.efi missing from rootfs (grub-efi-amd64-signed not installed)"
+[ -x "$ROOTFS/usr/bin/mokutil" ] || die "mokutil missing from rootfs"
+[ -x "$ROOTFS/usr/sbin/greetd" ] || die "greetd missing from rootfs"
+[ -x "$ROOTFS/usr/bin/tuigreet" ] || die "tuigreet missing from rootfs"
+[ -d "$ROOTFS/usr/share/icons/breeze_cursors/cursors" ] || die "breeze_cursors theme missing from rootfs (breeze-cursor-theme not installed)"
 log "aegis-install + installer tools verified in rootfs"
 # --- v6 lab files (always, so they are never stale) -----------------------
 sudo mkdir -p "$ROOTFS/srv/labapp/plugins" "$ROOTFS/srv/labapp/public" "$ROOTFS/srv/labapp/flags" "$ROOTFS/var/log/aegis-lab" "$ROOTFS/var/lib/aegis-lab" "$ROOTFS/etc/aegis-lab"
@@ -363,12 +443,15 @@ decoration {
 }
 animations {
     enabled = true
-    bezier = easeOut, 0.05, 0.9, 0.1, 1.05
-    animation = windows, 1, 5, easeOut, slide
-    animation = windowsOut, 1, 5, easeOut, slide
-    animation = border, 1, 8, default
-    animation = fade, 1, 5, default
-    animation = workspaces, 1, 6, easeOut, slide
+    bezier = nebulaSwift, 0.25, 0.46, 0.45, 0.94
+    bezier = nebulaSnappy, 0.05, 0.7, 0.1, 1.0
+    bezier = nebulaSharp, 0.4, 0.0, 0.2, 1.0
+    animation = windows, 1, 2, nebulaSwift, slide
+    animation = windowsOut, 1, 1, nebulaSharp, slide
+    animation = border, 1, 1, nebulaSharp
+    animation = fade, 1, 1, nebulaSwift
+    animation = workspaces, 1, 2, nebulaSwift, slide
+    animation = layers, 1, 2, nebulaSnappy, fade
 }
 dwindle {
     preserve_split = true
@@ -380,18 +463,20 @@ misc {
     disable_hyprland_logo = true
     disable_splash_rendering = true
 }
-cursor {
-    # v5.0.3 lesson, Hyprland-native form: the DRM hardware-cursor plane
-    # failed on QEMU virtio-vga and VirtualBox VMSVGA, leaving the
-    # pointer invisible. Software cursors draw into the framebuffer.
-    no_hardware_cursors = true
-}
+# Cursor (Phase 0A): no longer forced to software cursors. The v5.0.3
+# lesson stands for VMs (the DRM hardware-cursor plane failed on QEMU
+# virtio-vga and VirtualBox VMSVGA), but bare metal should use the
+# hardware plane. aegis-customise-apply detects virtualisation
+# (systemd-detect-virt) + reads ~/.config/aegis/customise.conf and
+# generates ~/.config/hypr/cursor.conf (theme/size/no_hardware_cursors);
+# aegis-gui re-runs it before every Hyprland start. The build seeds a
+# VM-safe default cursor.conf below so this source line never dangles.
+source = ~/.config/hypr/cursor.conf
 env = XDG_CURRENT_DESKTOP,Hyprland
 env = XDG_SESSION_TYPE,wayland
 env = MOZ_ENABLE_WAYLAND,1
 env = QT_QPA_PLATFORM,wayland
-env = XCURSOR_THEME,Adwaita
-env = XCURSOR_SIZE,24
+# XCURSOR_THEME / XCURSOR_SIZE come from cursor.conf (sourced above).
 # Keybinds — the shell exposes IPC (see quickshell/shell.qml):
 #   qs -c aegis ipc call aegis lock / toggleLauncher / showDesktopMenu
 # NOTE (v6, 2026-11-22): `-c aegis` is REQUIRED — without it the IPC
@@ -430,7 +515,9 @@ sudo cp "$SRC/src/hypr/hypridle.conf" "$ROOTFS/home/analyst/.config/hypr/hypridl
 sudo cp "$SRC/wallpaper-draft.png" "$ROOTFS/usr/share/aegis/wallpapers/aegis-v6.png"
 sudo cp "$SRC/wallpaper-animated.gif" "$ROOTFS/usr/share/aegis/wallpapers/aegis-v6-animated.gif"
 sudo cp "$SRC/src/wayland/wallpapers/"*.png "$ROOTFS/usr/share/aegis/wallpapers/" 2>/dev/null || true
-sudo cp "$ROOTFS/usr/share/aegis/wallpapers/aegis-v6.png" "$ROOTFS/home/analyst/.config/aegis/wallpaper.png"
+# Phase 0A: default wallpaper is the Nebula logo wallpaper (animated GIF
+# remains available; draft kept as aegis-v6.png).
+sudo cp "$ROOTFS/usr/share/aegis/wallpapers/aegis-nebula-logo.png" "$ROOTFS/home/analyst/.config/aegis/wallpaper.png"
 # swww (built from source; see swww-BUILD.md) + aegis-wallpaper helper.
 # Both binaries are required: swww-daemon serves the wallpaper, swww is
 # the client that sets/changes it.
@@ -440,10 +527,11 @@ sudo chmod 755 "$ROOTFS/usr/local/bin/swww" "$ROOTFS/usr/local/bin/swww-daemon"
 sudo cp "$SRC/src/wayland/aegis-colours.py" "$ROOTFS/usr/local/lib/aegis-colours.py"
 sudo chmod 755 "$ROOTFS/usr/local/lib/aegis-colours.py"
 sudo ln -sf /usr/local/lib/aegis-colours.py "$ROOTFS/usr/local/bin/aegis-colours"
-# Logo slot (user supplies the logo later — see README-v6.md). No logo
-# image is shipped; the slot is a documented path, not a file.
+# Phase 0A logo: shield/nebula master (logo/ in tree, SVG source there).
+sudo cp "$SRC/logo/logo.png" "$ROOTFS/usr/share/aegis/logo.png"
+sudo chmod 644 "$ROOTFS/usr/share/aegis/logo.png"
 sudo tee "$ROOTFS/usr/share/aegis/LOGO-SLOT-README.md" >/dev/null <<'LOGO_EOF'
-# AegisOS logo slot (v6.0.0 — logo skipped by the user, supplied later)
+# AegisOS logo (Phase 0A — shield/nebula master shipped in the image)
 Place the finished logo file here as:
   /usr/share/aegis/logo.png   (512x512 PNG, transparent background preferred)
 It is then picked up automatically by:
@@ -451,20 +539,92 @@ It is then picked up automatically by:
   * Lock screen — Quickshell shows it above the clock disc if present.
   * Desktop bar — the launcher button shows it (text "AegisOS" until then).
   * App launcher — the launcher header shows it if present.
-Until the file exists, the OS uses the text "AegisOS" everywhere.
+Replace this file to rebrand; surfaces fall back to text if it is missing.
 LOGO_EOF
+# --- Phase 0A host-side configs (always, so REUSE builds get them too) ----
+# greetd + tuigreet: configured for VT1 -> aegis-gui, but the service is
+# DISABLED in setup.sh and the default target stays multi-user, so the
+# tty1 getty + serial console + aegis-gui flow is unchanged. Opt in
+# with `sudo aegis-greeter enable` (graphical.target); revert with
+# `sudo aegis-greeter disable`. Fallback: Ctrl+Alt+F2 text login.
+sudo mkdir -p "$ROOTFS/etc/greetd"
+sudo tee "$ROOTFS/etc/greetd/config.toml" >/dev/null <<'GREETD_EOF'
+# AegisOS greetd config (Phase 0A). greetd is DISABLED by default;
+# enable with: sudo aegis-greeter enable   (see docs/phase0a.md)
+[terminal]
+vt = 1
+[default_session]
+command = "tuigreet --time --remember --asterisks --cmd /usr/local/bin/aegis-gui"
+user = "_greetd"
+GREETD_EOF
+sudo chmod 644 "$ROOTFS/etc/greetd/config.toml"
+# logind: lid close suspends (docked = ignore), idle handled by
+# hypridle's lock instead of logind, power key = poweroff.
+sudo mkdir -p "$ROOTFS/etc/systemd/logind.conf.d"
+sudo tee "$ROOTFS/etc/systemd/logind.conf.d/10-aegis.conf" >/dev/null <<'LOGIND_EOF'
+[Login]
+HandleLidSwitch=suspend
+HandleLidSwitchExternalPower=suspend
+HandleLidSwitchDocked=ignore
+HandlePowerKey=poweroff
+IdleAction=ignore
+LOGIND_EOF
+sudo chmod 644 "$ROOTFS/etc/systemd/logind.conf.d/10-aegis.conf"
+# Customisation config seed + VM-safe default cursor.conf (aegis-gui
+# regenerates cursor.conf from customise.conf on every GUI start;
+# format documented in src/bin/aegis-customise-apply + docs/phase0a.md).
+sudo tee "$ROOTFS/home/analyst/.config/aegis/customise.conf" >/dev/null <<'CUSTOMISE_EOF'
+# AegisOS customisation (key=value). Edited by hand or by the desktop UI.
+# cursor_theme: Xcursor theme name (a directory in /usr/share/icons)
+cursor_theme=breeze_cursors
+# cursor_size: integer 16..64
+cursor_size=24
+# hardware_cursors: auto (software in VMs, hardware on bare metal) | on | off
+hardware_cursors=auto
+CUSTOMISE_EOF
+sudo tee "$ROOTFS/home/analyst/.config/hypr/cursor.conf" >/dev/null <<'CURSOR_EOF'
+# Seeded by the build (VM-safe default). aegis-customise-apply
+# regenerates this from ~/.config/aegis/customise.conf at GUI start.
+cursor {
+    no_hardware_cursors = true
+}
+env = XCURSOR_THEME,breeze_cursors
+env = XCURSOR_SIZE,24
+CURSOR_EOF
+# Flatpak: bake in the Flathub remote file fetched VERBATIM at build
+# time (its embedded GPG key must never be typed from memory — a wrong
+# key breaks every flatpak install). No apps are pre-installed. If the
+# fetch fails the image ships without a remote; docs/phase0a.md gives
+# the one-liner: flatpak remote-add --if-not-exists flathub \
+#   https://dl.flathub.org/repo/flathub.flatpakrepo
+sudo mkdir -p "$ROOTFS/etc/flatpak/remotes.d"
+if curl -fsSL https://dl.flathub.org/repo/flathub.flatpakrepo -o "$WORK/flathub.flatpakrepo" 2>/dev/null \
+   && grep -q '^\[Flatpak Repo\]' "$WORK/flathub.flatpakrepo"; then
+  sudo cp "$WORK/flathub.flatpakrepo" "$ROOTFS/etc/flatpak/remotes.d/flathub.flatpakrepo"
+  sudo chmod 644 "$ROOTFS/etc/flatpak/remotes.d/flathub.flatpakrepo"
+  log "Flathub remote file baked in (fetched verbatim at build time)"
+else
+  log "WARNING: could not fetch flathub.flatpakrepo - image ships without a Flatpak remote (one-liner in docs/phase0a.md)"
+fi
+# AppArmor kernel params for installed systems (aegis-install runs
+# update-grub in the target, which reads /etc/default/grub). Debian's
+# kernel enables AppArmor by default; these make it explicit.
+if [ -f "$ROOTFS/etc/default/grub" ]; then
+  sudo sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="quiet splash apparmor=1 security=apparmor"|' "$ROOTFS/etc/default/grub"
+  grep -q 'apparmor=1' "$ROOTFS/etc/default/grub" || \
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash apparmor=1 security=apparmor"\n' | sudo tee -a "$ROOTFS/etc/default/grub" >/dev/null
+fi
 # Chrome: Wayland by default (falls back to XWayland if needed).
 sudo mkdir -p "$ROOTFS/usr/share/applications"
 if [ -f "$ROOTFS/usr/share/applications/google-chrome.desktop" ]; then
   sudo sed -i 's|^Exec=/usr/bin/google-chrome-stable|Exec=/usr/bin/google-chrome-stable --ozone-platform-hint=auto|' "$ROOTFS/usr/share/applications/google-chrome.desktop"
 fi
-# Plymouth: install the text-only aegis theme and rebuild initramfs.
+# Plymouth: install the aegis logo/progress theme and rebuild initramfs.
 sudo mkdir -p "$ROOTFS/usr/share/plymouth/themes/aegis"
 sudo cp -r "$SRC/plymouth/aegis/." "$ROOTFS/usr/share/plymouth/themes/aegis/"
-# Logo slot: the theme loads logo.png from its own dir; point it at the
-# single master location. Dangling until the user drops a logo in
-# (aegis.script null-checks a missing logo and stays text-only).
-sudo ln -sf /usr/share/aegis/logo.png "$ROOTFS/usr/share/plymouth/themes/aegis/logo.png"
+# NOTE: no symlink for the Plymouth logo - the theme bundles a real
+# logo.png; a symlink would dangle inside the initramfs (Plymouth runs
+# before the root filesystem mounts).
 sudo mount -t proc proc "$ROOTFS/proc" 2>/dev/null || true
 sudo mount --bind /dev "$ROOTFS/dev" 2>/dev/null || true
 sudo mount -t sysfs sysfs "$ROOTFS/sys" 2>/dev/null || true
@@ -594,11 +754,24 @@ set timeout=5
 set default=0
 menuentry "AegisOS v6" {
   set root=(hd0,msdos1)
-  linux /boot/$KERNEL root=/dev/sda1 rw splash console=tty0 console=ttyS0,115200
+  linux /boot/$KERNEL root=/dev/sda1 rw splash apparmor=1 security=apparmor console=tty0 console=ttyS0,115200
   initrd /boot/$INITRD
 }
 GRUB_EOF
 printf '/dev/sda1 / ext4 defaults 0 1\n' | sudo tee "$ROOTFS/etc/fstab" >/dev/null
+
+# --- 4b. package manifest (Phase 0A) ---------------------------------------
+# dpkg-query dump of everything in the image: shipped inside the image
+# (/usr/share/aegis/package-manifest.txt) and next to it in the output
+# dir, so "what is in this build" is answerable without booting it.
+sudo mkdir -p "$ROOTFS/usr/share/aegis"
+sudo chroot "$ROOTFS" dpkg-query -W -f='${Package}\t${Version}\t${Installed-Size}\n' 2>/dev/null \
+  | sort > "$WORK/package-manifest.txt" || die "package manifest generation failed (dpkg-query in chroot)"
+[ -s "$WORK/package-manifest.txt" ] || die "package manifest is empty"
+sudo cp "$WORK/package-manifest.txt" "$ROOTFS/usr/share/aegis/package-manifest.txt"
+sudo chmod 644 "$ROOTFS/usr/share/aegis/package-manifest.txt"
+cp "$WORK/package-manifest.txt" "$OUT/package-manifest.txt"
+log "package manifest: $(wc -l < "$WORK/package-manifest.txt") packages -> $OUT/package-manifest.txt (+ /usr/share/aegis/ in image)"
 
 # --- 5. pack rootfs into ext4 WITHOUT mounting (mkfs.ext4 -d) --------------
 log "packing ext4 filesystem (${IMG_SIZE_MB}MB image, partition at ${PART_OFFSET_MB}MiB)..."

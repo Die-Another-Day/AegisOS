@@ -28,7 +28,10 @@ installer refuses with instructions if one is not met:
    NTFS volume is refused.
 3. **BitLocker must be off** (fully decrypted). A BitLocker
    partition is refused; decrypt it in Windows first.
-4. **Secure Boot must be off** in firmware (no signed shim yet).
+4. **Secure Boot may stay on** — the installer puts Debian's signed
+   shim chain on the ESP (Phase 0A). Unproven on real hardware and
+   VirtualBox: if firmware blocks the AegisOS boot, turn Secure Boot
+   off and report it (see [phase0a.md](phase0a.md)).
 5. **UEFI/GPT Windows only.** MBR/BIOS-only Windows disks are not
    supported for alongside mode (whole-disk install still works).
    Boot the AegisOS installer session via UEFI so the boot entry
@@ -89,8 +92,10 @@ partition table updated to match.
   `sudo update-grub` (os-prober is enabled). The installer adds an
   explicit Windows Boot Manager chainload entry if os-prober finds
   none, so this should be rare.
-- **Secure Boot violation message:** Secure Boot is still on.
-  Turn it off in firmware — AegisOS cannot boot with it on yet.
+- **Secure Boot violation message:** the shim chain did not verify
+  on this firmware (unproven path — see [phase0a.md](phase0a.md)).
+  Turn Secure Boot off in firmware to boot, and report the machine/
+  firmware so the chain can be fixed.
 - **Installer refuses the disk:** read the refusal — it names the
   exact cause (BitLocker, hibernated/dirty NTFS, size limits) and
   the fix. Nothing was modified. See

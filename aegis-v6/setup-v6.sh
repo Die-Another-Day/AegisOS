@@ -93,11 +93,12 @@ fi
 cp "$SRC/wayland/aegis-colours.py" /usr/local/lib/aegis-colours.py 2>/dev/null || true
 chmod 755 /usr/local/lib/aegis-colours.py 2>/dev/null || true
 ln -sf /usr/local/lib/aegis-colours.py /usr/local/bin/aegis-colours 2>/dev/null || true
-# Plymouth theme (text-only; logo slot documented in README-v6.md)
+# Plymouth theme (logo + progress; Phase 0A)
 if [ -d "$P/plymouth/aegis" ]; then
   mkdir -p /usr/share/plymouth/themes/aegis
   cp -r "$P/plymouth/aegis/." /usr/share/plymouth/themes/aegis/
-  ln -sf /usr/share/aegis/logo.png /usr/share/plymouth/themes/aegis/logo.png
+  # No logo symlink: theme bundles a real logo.png (initramfs-safe).
+  [ -f "$P/logo/logo.png" ] && cp "$P/logo/logo.png" /usr/share/aegis/logo.png
   plymouth-set-default-theme aegis 2>/dev/null || echo "PLYMOUTH_THEME_FAILED"
   update-initramfs -u 2>/dev/null || echo "INITRAMFS_REBUILD_FAILED"
 fi

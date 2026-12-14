@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=Aegis
-Description=AegisOS boot splash — text-only "AegisOS" fading in and out over twinkling stars
+Description=AegisOS boot splash — Nebula shield logo and title fading in over twinkling stars, with a gold progress bar
 ModuleName=script
 
 [script]

@@ -22,13 +22,18 @@ a network you control.
 
 **Can I dual-boot with Windows?**
 Yes — [dual-boot.md](dual-boot.md). Requirements: UEFI/GPT
-Windows, Fast Startup off, BitLocker off, Secure Boot off, and a
-backup first. Proven against a fake-Windows fixture in QEMU; a
+Windows, Fast Startup off, BitLocker off, and a backup first.
+Secure Boot may stay on (signed shim, Phase 0A) but is unproven on
+real hardware. Proven against a fake-Windows fixture in QEMU; a
 real Windows install is your test to run in a VM first.
 
 **Does it work with Secure Boot?**
-Not yet. Turn Secure Boot off in firmware. A signed shim chain is
-planned but not shipped.
+The signed shim chain ships since Phase 0A (installer puts shim +
+MokManager + Debian-signed GRUB on the ESP), so Secure Boot may stay
+on for the stock signed kernel. It is unproven on real hardware and
+VirtualBox; if firmware blocks the boot, turn Secure Boot off and
+report it. MOK enrollment for your own signed code:
+`sudo aegis-mok-enroll` (see [phase0a.md](phase0a.md)).
 
 **How do updates work?**
 `sudo aegis-update apply` — Debian security updates plus signed

@@ -1,4 +1,11 @@
+//@ pragma IconTheme Adwaita
 // AegisOS v6 — Quickshell shell entry point.
+//
+// The IconTheme pragma above is load-bearing (phase-0a icon fix): without
+// it Quickshell takes the icon theme from the Qt platform theme, which is
+// unset on this image, so every Quickshell.iconPath() lookup missed and
+// the launcher showed magenta/black missing-texture checkerboards.
+// adwaita-icon-theme is what the build installs.
 //
 // Run with:  qs -c <this directory>
 // (from the build: qs -c /etc/aegis/quickshell, or ~/.config/quickshell/aegis)
@@ -9,6 +16,8 @@
 //   - LockScreen.qml     — lock surface content, one per screen via WlSessionLock
 //   - Launcher.qml       — app launcher dropdown (toggled from the bar)
 //   - DesktopMenu.qml    — right-click desktop menu
+//   - Customise.qml      — wallpaper/accent/animation/cursor/bar panel
+//                          (backed by ~/.config/aegis/customise.conf)
 //   - Desktop background — one full-screen Background-layer PanelWindow per
 //     screen whose MouseArea catches right-clicks and opens DesktopMenu.
 //
@@ -22,6 +31,7 @@
 //   qs -c aegis ipc call aegis lock
 //   qs -c aegis ipc call aegis toggleLauncher
 //   qs -c aegis ipc call aegis showDesktopMenu
+//   qs -c aegis ipc call aegis toggleCustomise
 // (`-c aegis` is required: without it the client looks for a "default"
 // config and never reaches this shell.)
 import QtQuick
@@ -38,6 +48,7 @@ ShellRoot {
     function lock() {
         launcher.close();
         desktopMenu.hide();
+        customise.close();
         root.locked = true;
     }
 
@@ -61,6 +72,10 @@ ShellRoot {
 
         function toggleLauncher(): void {
             launcher.toggle();
+        }
+
+        function toggleCustomise(): void {
+            customise.toggle();
         }
 
         function showDesktopMenu(): void {
@@ -116,6 +131,7 @@ ShellRoot {
             // the GNOME/macOS lock-screen top bar).
             onLauncherRequested: launcher.toggle()
             onLockRequested: root.lock()
+            onCustomiseRequested: customise.toggle()
         }
     }
 
@@ -167,11 +183,17 @@ ShellRoot {
         id: launcher
         onLockRequested: root.lock()
         onPowerRequested: powerOffProc.run(["systemctl", "poweroff"])
+        onCustomiseRequested: customise.show()
     }
 
     DesktopMenu {
         id: desktopMenu
         onLockRequested: root.lock()
+        onCustomiseRequested: customise.show()
+    }
+
+    Customise {
+        id: customise
     }
 
     // One-shot process used for the launcher's Power Off action.

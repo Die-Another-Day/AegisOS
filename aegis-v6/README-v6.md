@@ -5,7 +5,7 @@ Red vs Blue lab (off by default), Saral 0.3.0 built in.
 
 **Docs:** [install](docs/install.md) · [dual-boot](docs/dual-boot.md)
 · [updating](docs/updating.md) · [FAQ](docs/faq.md) ·
-[troubleshooting](docs/troubleshooting.md)
+[troubleshooting](docs/troubleshooting.md) · [Phase 0A](docs/phase0a.md)
 
 ## What's new in v6 (vs v5.0.3)
 
@@ -24,6 +24,17 @@ Red vs Blue lab (off by default), Saral 0.3.0 built in.
   from the vendors' official installers.
 - **Logo slot** — the user designs the logo himself later (see below).
   No logo image is baked into v6.0.0.
+- **Phase 0A (2026-12-13, see [docs/phase0a.md](docs/phase0a.md))** —
+  signed shim/Secure Boot chain in the installer, PipeWire audio,
+  BlueZ + blueman, power-profiles-daemon + lid/suspend config, extra
+  Wi-Fi/GPU firmware, Flatpak, AppArmor, greetd+tuigreet installed
+  but **disabled by default** (`sudo aegis-greeter enable` to opt in;
+  tty1/serial flow unchanged), breeze cursor theme with
+  VM-vs-bare-metal cursor detection, essential apps (mousepad,
+  ristretto, mpv, xarchiver, qalculate-gtk, nm-applet, git, nano,
+  vim-tiny, zip/unzip/7zip), and a build-time package manifest.
+  Real-hardware / Secure Boot / VirtualBox behaviour of these is
+  unproven until tested there.
 
 ## What carries over unchanged from v5
 
@@ -36,9 +47,10 @@ Red vs Blue lab (off by default), Saral 0.3.0 built in.
 - `aegis-update` + `bootstrap-update.sh` (in-place updates: apt + signed patches, full image as fallback).
 - BIOS GRUB, hostname `aegis`, login `analyst` / `secure` (change it),
   lab user `labuser` / `lab123` (lab only).
-- The v5.0.3 cursor lesson: software cursors
-  (`cursor:no_hardware_cursors = true` in hyprland.conf) — the DRM
-  hardware-cursor plane failed on QEMU virtio-vga and VirtualBox VMSVGA.
+- The v5.0.3 cursor lesson, now VM-scoped (Phase 0A): software
+  cursors in VMs (the DRM hardware-cursor plane failed on QEMU
+  virtio-vga and VirtualBox VMSVGA), hardware cursors on bare metal,
+  via `aegis-customise-apply` + `~/.config/aegis/customise.conf`.
 
 ## Logo slot (logo skipped in v6.0.0 — supplied later by the user)
 
@@ -147,8 +159,10 @@ before anything is modified:
   modified.
 - **BitLocker must be off** (decrypted). A BitLocker-encrypted
   Windows partition is refused; decrypt it in Windows first.
-- **Secure Boot must be off** in firmware (signed shim is not
-  supported yet).
+- **Secure Boot may stay on** (Phase 0A: the installer lays
+  Debian's signed shim chain on the ESP), but that chain is unproven
+  on real hardware/VirtualBox — if it blocks the boot, turn Secure
+  Boot off in firmware and report it. See docs/phase0a.md.
 - Boot the AegisOS installer session itself via **UEFI** so the
   AegisOS NVRAM boot entry can be created. MBR/BIOS-only Windows
   disks are not supported for alongside mode (whole-disk install
@@ -174,8 +188,9 @@ fallback `EFI/BOOT/BOOTX64.EFI`, plus an NVRAM entry when the
 firmware allows) and BIOS. The installed system has your own sudo
 account, fresh machine-id and SSH host keys, the lab still OFF by
 default, root locked, and the default `analyst` account removed —
-`analyst`/`secure` does not work after install. Secure Boot (signed
-shim) is not supported yet.
+`analyst`/`secure` does not work after install. Secure Boot: shim +
+MokManager + signed GRUB are installed on the ESP (Phase 0A;
+unproven on real hardware — see docs/phase0a.md).
 
 Non-interactive form (passwords via environment or file, never
 argv): `aegis-install --disk /dev/sdb --user <name> --hostname
@@ -242,3 +257,7 @@ agree): `SECUREOS_BIND_IP` and `SECUREOS_ALLOW_PUBLIC`. The build fails
   real Windows boot after shrink, real BitLocker/Fast Startup
   states, real hardware, and Secure Boot remain unproven. Back up
   before shrinking a real Windows partition.
+- Phase 0A additions (shim/Secure Boot, greetd login, PipeWire,
+  Bluetooth, suspend, Flatpak, hardware cursors on bare metal) are
+  build-verified only; real-hardware and VirtualBox behaviour is
+  unproven. See docs/phase0a.md for the per-item caveats.

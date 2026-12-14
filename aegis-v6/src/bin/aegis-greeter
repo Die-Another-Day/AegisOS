@@ -1,0 +1,47 @@
+#!/bin/bash
+# aegis-greeter — opt-in graphical login (greetd + tuigreet).
+#
+# Phase 0A design: greetd/tuigreet are INSTALLED and CONFIGURED
+# (/etc/greetd/config.toml, VT1, tuigreet -> aegis-gui) but DISABLED by
+# default. The default boot stays exactly as before: multi-user.target,
+# getty login on tty1 (+ serial console ttyS0), GUI only via aegis-gui.
+# That keeps the QEMU serial test flow and analyst/secure console login
+# working unchanged.
+#
+#   sudo aegis-greeter enable    # greetd on VT1 at boot (graphical.target)
+#   sudo aegis-greeter disable   # back to tty1 getty + multi-user.target
+#   aegis-greeter status
+#
+# Fallback if the greeter ever misbehaves: Ctrl+Alt+F2 gives a normal
+# text login (getty on tty2+ is untouched), the serial console is
+# untouched, and `sudo aegis-greeter disable` restores the old boot.
+set -u
+
+case "${1:-status}" in
+  enable)
+    [ "$(id -u)" = 0 ] || { echo "aegis-greeter enable needs root: sudo aegis-greeter enable" >&2; exit 1; }
+    command -v greetd >/dev/null 2>&1 || { echo "greetd is not installed in this image" >&2; exit 1; }
+    command -v tuigreet >/dev/null 2>&1 || { echo "tuigreet is not installed in this image" >&2; exit 1; }
+    [ -f /etc/greetd/config.toml ] || { echo "/etc/greetd/config.toml missing" >&2; exit 1; }
+    systemctl enable greetd.service
+    systemctl set-default graphical.target
+    echo "Graphical login enabled: greetd+tuigreet will own VT1 on next boot."
+    echo "Log in there and the Hyprland desktop starts (aegis-gui)."
+    echo "Fallback: Ctrl+Alt+F2 for a text login; 'sudo aegis-greeter disable' to revert."
+    echo "Note: this path is not yet proven on real hardware / VirtualBox."
+    ;;
+  disable)
+    [ "$(id -u)" = 0 ] || { echo "aegis-greeter disable needs root: sudo aegis-greeter disable" >&2; exit 1; }
+    systemctl disable greetd.service 2>/dev/null || true
+    systemctl set-default multi-user.target
+    systemctl enable getty@tty1.service 2>/dev/null || true
+    echo "Graphical login disabled: tty1 text login + aegis-gui (the default)."
+    ;;
+  status)
+    echo "default target: $(systemctl get-default 2>/dev/null || echo unknown)"
+    echo "greetd:         $(systemctl is-enabled greetd.service 2>/dev/null || echo not-installed)"
+    echo "config:         /etc/greetd/config.toml"
+    ;;
+  *)
+    echo "usage: aegis-greeter [enable|disable|status]" >&2; exit 1 ;;
+esac
